@@ -34,6 +34,8 @@ The guardrails, in short:
 - Any construct written only to steer the compiler is declared with a `fakematch:` comment, within the contract's rule.
 - Scope, compiler and flags change only through `/decomp-setup`, recorded in an ADR.
 
+Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, or a field reached by pointer arithmetic. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
+
 ## Template search
 
 A **template** is a unit's source with choice points, each listing alternative spellings of the text at that place. The layout documents its grammar: the macros (`PERM_GENERAL`, `PERM_VAR`, `PERM_ONCE`, `PERM_INT`, `PERM_LINESWAP`, `PERM_IGNORE`), a paired form of `PERM_VAR` that makes two places vary under one choice, a label and kind per choice point, a likelihood per alternative, and the limits the tool enforces. Searches on one machine share a pool of compile slots, sample a template too large for one block from the alternatives' likelihoods, and learn across rounds (mutation and crossover of the best earlier candidates, project history, advice to stop). A **gate**, computed from the ticket's size tier and its check trail, decides when a writer may start one.
