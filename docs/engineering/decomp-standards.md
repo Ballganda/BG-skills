@@ -29,12 +29,14 @@ The guardrails, in short:
 - No assembly in any form, even where the original used it; such a function is `asm-origin` and out of scope.
 - Only the contract's compiler and flags, with pragmas and attributes held to the contract's allowlists, and no spelling that hides a directive from a reader.
 - Bytes come straight from the compiler, with no post-processing.
-- Every declaration comes from the shared headers or from evidence in the binary.
+- Every declaration comes from the shared headers or from evidence in the binary. The tool refuses a unit that defines its own copy of a type a shared header defines.
 - Only the project tool records a match.
 - Any construct written only to steer the compiler is declared with a `fakematch:` comment, within the contract's rule.
 - Scope, compiler and flags change only through `/decomp-setup`, recorded in an ADR.
 
 Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, or a field reached by pointer arithmetic. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
+
+A rule switched on after a function matched cannot undo the match. `revalidate` reports what that function trips as `legacy` debt while its bytes still match, and `check` and `verify` still refuse it.
 
 ## Twins
 
