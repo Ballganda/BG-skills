@@ -34,6 +34,8 @@ The guardrails, in short:
 - Any construct written only to steer the compiler is declared with a `fakematch:` comment, within the contract's rule.
 - Scope, compiler and flags change only through `/decomp-setup`, recorded in an ADR.
 
+Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, or a field reached by pointer arithmetic. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
+
 ## Twins
 
 **Twins** are functions that are the same code apart from the addresses they call and read, such as accessors, thunks and instantiations of one template. The `twins` command lists them in groups, largest first, with how many of each group are matched, or the one group of a ticket you name. The group sizes show how much of a target repeats before any model is spent on it.

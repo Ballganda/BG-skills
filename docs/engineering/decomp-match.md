@@ -45,6 +45,8 @@ Each pass runs `python tools/decomp.py check <id> --category <c>`, naming its re
 
 A `check` run again with nothing changed that decides the result (source, included headers, symbol map, compiler, contract, adapters, machine) builds nothing. It prints the earlier result marked `unchanged: true`, a `guardrail` or `build-fail` with its stored message, and tells the writer to make a change or stop. A different `--category` on the repeat is not recorded, and the output says so: a category stays with the attempt that produced the difference. The repeat is no attempt: it adds nothing to the check trail, so it cannot open template search, spend the ticket's attempt budget, or count toward escalation. `--force` builds anyway.
 
+Each result also lists the unit's **debt**: shortcuts the project accepts but counts, such as a `fakematch:` steering line or a field reached by pointer arithmetic. Debt never blocks a match. The writer removes it where the evidence allows, while it still holds the function, and reports a field the shared headers lack as a reference gap.
+
 The leading idea is **one change per iteration against the first difference**. Later differences are often echoes of the first, so chasing them wastes attempts. A change that does not lower `differ_bytes` is reverted unless it moves the first difference later. [MISMATCH.md](../../skills/engineering/decomp-match/MISMATCH.md) maps what the first difference looks like to its category and the source levers that move it.
 
 ## The template step

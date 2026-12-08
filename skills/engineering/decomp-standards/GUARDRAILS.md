@@ -8,8 +8,22 @@ The project tool (`tools/decomp.py`) enforces every rule a script can check; the
 4. **Bytes straight from the compiler.** No editing objects, no post-processing, no linker or section tricks that place bytes.
 5. **Evidence-backed declarations.** Every field, type, signature, and calling convention comes from the shared headers or from evidence in the binary, and every symbol's address from the symbol map. When one is missing or wrong, stop and report a `reference-gap`: the shared fix belongs to `decomp-reference`, never to a local copy in the unit file.
 6. **The tool records matches.** Statuses, ledger lines, and match claims come only from `tools/decomp.py`. A report cites the attempt id the tool printed.
-7. **Codegen steering is declared.** A construct written only to steer the compiler (a dummy variable, a needless `volatile`, a template-search alternative tagged as steering) is allowed only as far as the contract's fakematch rule allows, and carries a `fakematch: <why>` comment.
+7. **Codegen steering is declared.** A construct written only to steer the compiler (a dummy variable, a needless `volatile`, a template-search alternative tagged as steering) is allowed only as far as the contract's fakematch rule allows, and carries a `fakematch: <why>` comment. Where the rule is `forbidden`, the tool refuses the comment itself.
 8. **Scope belongs to the user.** What is in scope, the compiler, and the flags change only through `/decomp-setup`, recorded in a dated ADR.
+
+## Debt
+
+The tool sorts what its scan finds into two classes.
+
+- A **refusal** breaks a rule above and fails the attempt: the result is `guardrail`.
+- **Debt** is a shortcut that is accepted, counted and listed. It never changes a result, and it never turns a refusal into a pass.
+
+`check` lists each debt line of the unit's source, and `verify` counts them by kind in the attempt record. The kinds:
+
+- `steering`: a line carrying a `fakematch:` comment, where rule 7 allows it. Where the fakematch rule is `forbidden`, the line is a refusal instead.
+- `pointer-arithmetic`: a field reached by casting a pointer to a byte pointer, adding or subtracting a constant, casting again, and dereferencing, as in `*(int *)((char *)p + 8)`. A byte pointer points to `char`, `signed char`, `unsigned char`, `int8_t`, `uint8_t`, `std::byte`, or a name a `typedef` or `using` in the project gives one of them. Such a line usually marks a member a shared header lacks (rule 5).
+
+The scan reads the text of each line, so a spelling it does not know is not listed: debt never replaces the auditor's reading.
 
 ## Auditor checklist
 
