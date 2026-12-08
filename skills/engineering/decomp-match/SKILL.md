@@ -40,6 +40,8 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 - **`differ`**: open the diff report and find the **first** differing instruction. Read [MISMATCH.md](MISMATCH.md) for its category, write two or three ranked hypotheses (each with the change it predicts will remove the difference), then make **one** change per iteration. Progress is a falling `differ_bytes`; a change that does not lower it is reverted, unless it moves the first difference later. When the JSON says `search_open` is true, take the template step instead of a single change.
 - **`bytes-match`**: done.
 
+A result marked `unchanged: true` is the earlier one printed again, because nothing that decides it changed. It is not an attempt: make a change or stop.
+
 ### Template step
 
 `search_open` true means a template round is allowed: the tool judged that small source variations may fix what is left. A `search_reason` says why. When it is false, `search` refuses, so keep making single changes.
@@ -54,7 +56,7 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 
 A template round is one attempt. A summary with `repeat: true` is not one: every candidate came from the result cache, so the round told you nothing new and costs nothing. Do not run an unchanged template again; change it first. A file with no choice point is refused: a plain compile is `check`'s job. When a round leaves the best `differ_bytes` no lower than the one before, stop and report the ticket as stuck in `note`: do not run a third plateau round.
 
-Stop at a local `bytes-match` or when the contract's attempt budget for this tier is spent. Each `check` run and each template round is one attempt.
+Stop at a local `bytes-match` or when the contract's attempt budget for this tier is spent. Only changed checks and template rounds are attempts: count those.
 
 ## 5. Commit and report
 
