@@ -7,7 +7,7 @@ Standard library only. Run from the project root: python tools/decomp.py <cmd>.
 
 Sections are marked by a banner line `# ---------- name ----------`; search for it.
 Sections, in file order: environment; tickets; ledger; ticket lifecycle; build and
-compare; commands; twins; check trail and the template-search gate; template search;
+compare; commands; twins; port; check trail and the template-search gate; template search;
 template search: the priors, and which candidates a block tries when it cannot try
 them all; template search: the compile-slot pool; template search: the compiler
 launcher; template search: the block scheduler; template search: tuning and the
@@ -1563,6 +1563,234 @@ def cmd_twins(a):
     for g in groups:
         matched = sum(ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in MATCHED for tid in g)
         print(f"{index[g[0]]['size']}B {len(g)} members {matched} matched: {' '.join(g)}")
+
+
+# ---------- port ----------
+
+PORTS = "ports.jsonl"  # the ledger of ports tried: one record per pair of ticket and donor source
+PORTABLE = READY + ("claimed",)  # statuses of a ticket a port may be tried for
+IDENTIFIER = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
+
+
+def marked_span(text, tid):
+    """Where a function's text stands in its unit's source: (its marker's start, the next marker's start or the end).
+    None unless its marker stands once."""
+    marks = list(MARKER.finditer(text))
+    at = [k for k, m in enumerate(marks) if m.group(1) == tid]
+    if len(at) != 1:
+        return None
+    return marks[at[0]].start(), marks[at[0] + 1].start() if at[0] + 1 < len(marks) else len(text)
+
+
+def port_tries():
+    """The pairs of ticket and donor source a port was tried for: {(ticket id, SHA-256 of the donor's text)}."""
+    return {(r["ticket"], r["donor_sha256"]) for r in records(PORTS)}
+
+
+def port_donors(group, read):
+    """The twins of a group a port may copy, in address order: (ticket, its function's text) for each that is audited
+    and integrated. read gives a source file's text by its path, or None."""
+    out = []
+    for tid in group:
+        if not ticket_path(tid).is_file():
+            continue
+        o = read_ticket(tid)[0]
+        text = read(o["source"]) if o["status"] in FINISHED else None
+        span = marked_span(text, tid) if text is not None else None
+        if span:
+            out.append((o, text[span[0]:span[1]]))
+    return out
+
+
+def untried_donor(tid, donors, tried):
+    """The first donor whose source no port of ticket tid has tried, or None."""
+    return next(((o, text) for o, text in donors if (tid, sha(text.encode())) not in tried), None)
+
+
+def checkout_text(path):
+    """A file of this checkout as text with its line endings kept, or None."""
+    try:
+        with open(ROOT / path, encoding="utf-8", errors="replace", newline="") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def branch_text(ref, path):
+    """A file as a branch holds it, as text with its line endings kept, or None."""
+    r = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT, capture_output=True)
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
+
+
+def names_at(symbols, address, unit):
+    """The names the symbol map gives an address, as code in `unit` may spell them: the global ones first, then the
+    ones private to that unit, without the unit in front."""
+    out = []
+    for name, at in symbols.items():
+        if isinstance(at, str) and same_address(at) == same_address(address):
+            owner, private, own = name.rpartition(":")
+            if not private or owner == unit:
+                out.append((bool(private), own))
+    return [name for _, name in sorted(out)]
+
+
+def source_names(donor, recipient, words):
+    """How a pair of symbol names is spelled in a source holding `words`: (the donor's spelling, the recipient's).
+
+    A name is read as the symbol map spells it. Where no such word stands in the source, the object file decorates
+    the name: the spelling is the longest word the donor's name holds, when the recipient's name is the same but
+    for that word. None when neither reading finds the donor's name.
+    """
+    if donor in words:
+        return donor, recipient
+    for word in sorted((w for w in words if w in donor), key=lambda w: (-len(w), w)):
+        at = donor.find(word)
+        while at >= 0:
+            head, tail = donor[:at], donor[at + len(word):]
+            core = recipient[len(head):len(recipient) - len(tail)]
+            if (recipient.startswith(head) and recipient.endswith(tail) and len(recipient) > len(head) + len(tail)
+                    and IDENTIFIER.fullmatch(core)):
+                return word, core
+            at = donor.find(word, at + 1)
+    return None
+
+
+def port_renames(donor, t, block, index, symbols):
+    """What a port of donor's function text to ticket t renames: (renames, missing, conflict).
+
+    renames is {donor's spelling: recipient's spelling}. missing lists the addresses that need a name the symbol map
+    lacks. conflict says which donor name would become two recipient names, and comes before any missing name. The
+    functions' own addresses are paired, then their references by position: a pair of equal addresses needs no name.
+    """
+    pairs = [(donor["address"], t["address"])] + [
+        (d["target"], r["target"]) for d, r in zip(index[donor["id"]]["references"], index[t["id"]]["references"])]
+    to, missing, named = {}, [], []
+    for d, r in pairs:  # a conflict is one by address, so no name the map gains can settle it
+        theirs, mine = names_at(symbols, d, donor["unit"]), names_at(symbols, r, t["unit"])
+        first = to.setdefault(same_address(d), r)
+        if same_address(first) != same_address(r):
+            first = (names_at(symbols, first, t["unit"]) or [first])[0]
+            return {}, [], f"{(theirs or [d])[0]} would become {first} and {(mine or [r])[0]}"
+        if same_address(d) != same_address(r):
+            missing += [a for a, names in ((d, theirs), (r, mine)) if not names and a not in missing]
+            named.append((theirs, mine))
+    if missing:
+        return {}, missing, ""
+    words, renames = set(IDENTIFIER.findall(lexed(block)[0])), {}
+    for theirs, mine in named:
+        spelled = next(filter(None, (source_names(name, mine[0], words) for name in theirs)), None)
+        if spelled and renames.setdefault(spelled[0], spelled[1]) != spelled[1]:
+            return {}, [], f"{spelled[0]} would become {renames[spelled[0]]} and {spelled[1]}"
+    return renames, [], ""
+
+
+def ported_text(block, tid, renames):
+    """A donor's function text as the ticket tid's: its marker names tid, and each renamed word in code (never in a
+    comment or a literal) is replaced as a whole identifier."""
+    marker = MARKER.match(block)
+    out, at = [block[:marker.start(1)], tid], marker.end(1)
+    for word in IDENTIFIER.finditer(lexed(block)[0], at):
+        if word.group() in renames:
+            out += [block[at:word.start()], renames[word.group()]]
+            at = word.end()
+    text = "".join(out + [block[at:]])
+    return text if text.endswith("\n") else text + "\n"
+
+
+def placed(text, t, block):
+    """A unit's source with a function's text under ticket t's marker.
+
+    It replaces what stands from the marker to the next one. Where the source has no such marker, it goes in
+    address order: before the first marked function at a higher address, else at the end. A marker that stands
+    twice is left for the guardrail scan to refuse.
+    """
+    marks = list(MARKER.finditer(text))
+    span = marked_span(text, t["id"])
+    if not span and any(m.group(1) == t["id"] for m in marks):
+        return text
+    if not span:
+        later = (m.start() for m in marks if ticket_path(m.group(1)).is_file()
+                 and address_order(read_ticket(m.group(1))[0]["address"]) > address_order(t["address"]))
+        span = (next(later, len(text)),) * 2
+    head = text[:span[0]]
+    return head + ("\n" if head and not head.endswith("\n") else "") + block + text[span[1]:]
+
+
+def cmd_port(a):
+    """Port an audited and integrated twin's source to an open ticket, and build and compare it as `check` does.
+    With no ticket, list each ready ticket that has such a twin not yet tried."""
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    groups, tried = twin_groups(index), port_tries()
+    if not a.id:
+        for g in groups:
+            donors = None
+            for tid in g:
+                if ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in READY:
+                    donors = port_donors(g, checkout_text) if donors is None else donors
+                    donor = untried_donor(tid, donors, tried)
+                    if donor:
+                        print(f"{tid} {donor[0]['id']}")
+        return
+    t, _ = read_ticket(a.id)
+    if t["status"] not in PORTABLE:
+        die(f"{a.id} is {t['status']}; port needs {', '.join(PORTABLE[:-1])} or {PORTABLE[-1]}")
+    group = next((g for g in groups if a.id in g), None)
+    if not group:
+        die(f"{a.id} has no twins")
+    integ, branch = CFG["integration_branch"], f"w/{a.id}"
+    donors = port_donors(group, lambda path: branch_text(integ, path))
+    if not donors:
+        die(f"no twin of {a.id} is integrated with its source on {integ}: only an audited and integrated twin is a donor")
+    found = untried_donor(a.id, donors, tried)
+    if not found:
+        die(f"already tried: a port of {a.id} from {', '.join(o['id'] for o, _ in donors)}. "
+            "A port is tried once per ticket and donor source, so the ticket goes to a writer")
+    if git("branch", "--list", branch).strip():
+        die(f"the branch {branch} exists, and a port starts it from {integ}: a writer's work is never overwritten. "
+            "Remove the branch first")
+    donor, block = found
+    try:
+        symbols = json.loads(branch_text(integ, SYMBOLS) or "{}")
+    except ValueError:
+        die(f"{SYMBOLS} on {integ} is not JSON")
+    out = {"twin": donor["id"], "result": "", "differ_bytes": None}
+    renames, missing, conflict = port_renames(donor, t, block, index, symbols)
+    if missing:  # no try: the port runs once the map holds the names
+        note = f"gap: a port from twin {donor['id']} needs a name in the symbol map for {', '.join(missing)}"
+        if note not in " ".join(read_ticket(a.id)[1].split()):
+            append_note(a.id, note)
+        print(json.dumps(dict(out, result="gap", missing=missing)))
+        return
+    record = {"ticket": a.id, "unix": now(), "twin": donor["id"], "donor_sha256": sha(block.encode())}
+    if conflict:
+        append(PORTS, dict(record, result="name-conflict", differ_bytes=None))
+        append_note(a.id, f"port of twin {donor['id']}: name-conflict: {conflict}")
+        print(json.dumps(dict(out, result="name-conflict", conflict=conflict)))
+        return
+    environment, compiler = prepare(t)
+    report = check_dir(a.id) / "port.txt"  # beside the report of `check`, which it leaves as it is
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_bytes(b"")
+    with Worktree(integ) as tree:
+        dest = Path(tree) / t["source"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "w", encoding="utf-8", newline="") as f:
+            f.write(placed(branch_text(integ, t["source"]) or "", t, ported_text(block, a.id, renames)))
+        result, n, log = build_and_diff(environment, t, compiler, tree, str(report))
+        if result == "bytes-match":  # the one file, as a writer commits it
+            git("add", "--", t["source"], cwd=tree)
+            git("commit", "-q", "--allow-empty", "-m", f"decomp: {a.id} port of twin {donor['id']}", cwd=tree)
+            git("branch", branch, "HEAD", cwd=tree)
+    append(PORTS, dict(record, result=result, differ_bytes=n))
+    if result == "bytes-match":
+        out["branch"] = branch
+    else:
+        append_note(a.id, f"port of twin {donor['id']}: {result}" + ("" if n is None else f" {n}B"))
+    print(json.dumps(dict(out, result=result, differ_bytes=n, report=str(report))))
+    if log:
+        print(log)
 
 
 # ---------- check trail and the template-search gate ----------
@@ -6687,6 +6915,7 @@ def main():
     x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
     x.set_defaults(f=cmd_refs)
     x = s.add_parser("twins"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_twins)
+    x = s.add_parser("port"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_port)
     x = s.add_parser("dossier"); x.add_argument("id"); x.add_argument("--gaps", action="store_true")
     x.set_defaults(f=cmd_dossier)
     x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
