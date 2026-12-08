@@ -1340,11 +1340,12 @@ def trail(tid):
     return [r for r in (json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()) if r["ticket"] == tid]
 
 
-def append_trail(tid, by, result, differ_bytes, category):
-    """Add one attempt to the check trail. by is `check` or `search`."""
+def append_trail(tid, by, result, differ_bytes, category, **more):
+    """Add one attempt to the check trail. by is `check` or `search`; more holds the fields only a `check` has."""
     p = checkout_dir() / TRAIL
     p.parent.mkdir(parents=True, exist_ok=True)
-    rec = {"unix": now(), "ticket": tid, "by": by, "result": result, "differ_bytes": differ_bytes, "category": category}
+    rec = {"unix": now(), "ticket": tid, "by": by, "result": result, "differ_bytes": differ_bytes, "category": category,
+           **more}
     with p.open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
 
@@ -1383,20 +1384,63 @@ def check_dir(tid):
     return checkout_dir() / "check" / tid
 
 
+def input_fingerprint(t, compiler, tree):
+    """One hash over all that decides what `check` finds for ticket t in tree. The writer's category is not part of it.
+
+    The files are the source, every project header it reaches, the symbol map, the expected bytes, and
+    everything under tools/ (the adapter scripts that the contract's commands run, and this tool).
+    """
+    tree = Path(tree)
+    files = [t["source"], SYMBOLS, t["expected"]]
+    if (tree / t["source"]).is_file():
+        files += included(tree, t["source"])[0]
+    files += sorted(p.relative_to(tree).as_posix() for p in (tree / "tools").rglob("*")
+                    if p.is_file() and "__pycache__" not in p.parts)
+    inputs = {"compiler": compiler, "contract": CFG, "address": t["address"],
+              "environment": environment_stamp(toolchain()),
+              "files": [[f, file_sha(tree / f) if (tree / f).is_file() else None] for f in files]}
+    return sha(json.dumps(inputs, sort_keys=True).encode())
+
+
+def unchanged_check(tid, fingerprint, report):
+    """The ticket's latest `check` record when its result still stands, else None.
+
+    It stands when it holds a compared result, was made from these inputs, and the report on disk is the
+    one it left: a check that was killed leaves another. A record without a fingerprint never stands.
+    """
+    last = next((r for r in reversed(trail(tid)) if r["by"] == "check"), {})
+    stands = (last.get("fingerprint") == fingerprint and last["result"] in ("bytes-match", "differ")
+              and report.is_file() and file_sha(report) == last.get("report_sha256"))
+    return last if stands else None
+
+
+def print_check(t, result, differ_bytes, report, **more):
+    """The one JSON line of `check`, with the gate as the trail has it now."""
+    is_open, reason = gate(t)
+    print(json.dumps({"result": result, "differ_bytes": differ_bytes, "report": str(report),
+                      "search_open": is_open, "search_reason": reason, **more}))
+
+
 def cmd_check(a):
     t, _ = read_ticket(a.id)
     if a.category and a.category not in CATEGORIES:
         die(f"unknown category {a.category}; the mismatch categories are {', '.join(sorted(CATEGORIES))}")
     environment, compiler = prepare(t)
     report = check_dir(t["id"]) / "diff.txt"  # one path per ticket: this check's report replaces the last one's
+    fingerprint = input_fingerprint(t, compiler, os.getcwd())
+    last = None if a.force else unchanged_check(t["id"], fingerprint, report)
+    if last:  # nothing is built or recorded, so it is no attempt
+        print_check(t, last["result"], last["differ_bytes"], report, unchanged=True,
+                    note="nothing that decides the result changed since the last check, so nothing was built "
+                         "or recorded: make a change or stop")
+        return
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(b"")
-    report = str(report)
-    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), report)
+    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report))
     category = "" if result == "bytes-match" else a.category or ("build-fail" if result == "build-fail" else "")
-    append_trail(t["id"], "check", result, n, category)
-    is_open, reason = gate(t)
-    print(json.dumps({"result": result, "differ_bytes": n, "report": report, "search_open": is_open, "search_reason": reason}))
+    append_trail(t["id"], "check", result, n, category, fingerprint=fingerprint,
+                 report_sha256=file_sha(report) if report.is_file() else None)
+    print_check(t, result, n, report)
     if log:
         print(log)
 
@@ -6309,7 +6353,8 @@ def main():
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
     x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
     x.set_defaults(f=cmd_refs)
-    x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category"); x.set_defaults(f=cmd_check)
+    x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
+    x.add_argument("--force", action="store_true"); x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
     x.add_argument("--category"); x.add_argument("--branch"); x.add_argument("--template-round", action="store_true")
     x.set_defaults(f=cmd_verify)
