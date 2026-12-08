@@ -18,7 +18,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 | `src/` | Reconstructed source, one file per unit | writers |
 | `include/` | Shared declarations | `decomp-reference` |
 | `symbols.json` | The **symbol map**: one JSON object, symbol name to its address in the original. See [Symbol map](#symbol-map) | `tools/inventory` seeds it, `decomp-reference` extends it |
-| `ledger/` | `attempts.jsonl`, `matches.jsonl`, `events.jsonl`, `evidence/`, `github.json` | `decomp.py` only |
+| `ledger/` | `attempts.jsonl`, `matches.jsonl`, `events.jsonl`, `ports.jsonl`, `evidence/`, `github.json` | `decomp.py` only |
 | `PATTERNS.md` | Proven lessons | `/decomp-run` |
 | `OPEN.md` | Recurring unsolved failures | `decomp.py report` |
 
@@ -51,6 +51,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - `trail.jsonl`: the [check trail](#check-trail).
 - `perf.jsonl`: the [performance log](#performance-log).
 - `check/<ticket id>/diff.txt`: the diff report of the ticket's last `check`.
+- `check/<ticket id>/port.txt`: the diff report of the ticket's last [`port`](#port) that built.
 - `search/<ticket id>/`: the ticket's last template round.
   - It holds the round's template.
   - It holds each candidate's score.
@@ -122,6 +123,7 @@ claimed_at:
 ```
 
 - Notes are one line per attempt, appended by `decomp.py note`.
+- A [`port`](#port) that fails or finds a gap appends its own note.
 - Notes are read by the next writer on this ticket and by no one else.
 
 ## Statuses
@@ -154,6 +156,10 @@ All lines are JSON, one per line, with Unix times.
   - A `link` event also holds `source_bytes` and `in_scope_bytes`.
   - Once a file was linked, a `link` event also holds its `sha256` and `size`.
   - A mismatch adds `first_differ`, the first differing file offset.
+- `ports.jsonl`: one record per [`port`](#port) tried: `ticket`, `unix`, `twin`, `donor_sha256`, `result`, `differ_bytes`.
+  - `donor_sha256` is the SHA-256 of the donor's function text, from its marker to the next marker.
+  - `result` is `bytes-match`, `differ`, `build-fail`, `guardrail`, or `name-conflict`.
+  - It is no attempt and no match: only `verify` and `audit` record those.
 
 ## Commands
 
@@ -170,6 +176,8 @@ Commands with detail link to their section below the table.
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
 | `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
 | `twins [<id>]` | List the groups of twin functions, or one ticket's group. See [twins](#twins) |
+| `port <id>` | Write a matched twin's source to an open twin's writer branch, then build and compare it. See [port](#port) |
+| `port` | List each ready ticket that has a matched twin not yet tried. See [port](#port) |
 | `dossier <id> [--gaps]` | Print what the tool knows about one ticket, or only its unresolved references. See [dossier](#dossier) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
@@ -192,11 +200,11 @@ Commands with detail link to their section below the table.
 
 ### Machine checks and exit 6
 
-- `inventory`, `disasm`, `refs`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
-- `check`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `inventory`, `disasm`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
+- `check`, `port`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
 - `twins`, `similar`, and `dossier` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
-- `check`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
+- `check`, `port`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
   - its unit's compiler is missing from `toolchain.json`, listed only for another host, or not provisioned.
 - A compiler that builds only other units does not stop this one.
@@ -267,6 +275,60 @@ Commands with detail link to their section below the table.
   - It is built again when `inventory.json` or the `reference` command changes.
   - An edit inside the adapter's script leaves the command as it was: delete the file to build the index again.
 
+### port
+
+`port <id>` writes a matched twin's source to an open [twin](#twins), with the names that differ replaced, then builds and compares it. It runs no model.
+
+- Run it from the integration checkout, as `verify` is.
+- **A port is an attempt, not a match.** A byte match still passes `verify`, the audit and integration, as a writer's does.
+  - The one-file rule, the guardrail scan and the fakematch rule apply to a ported source unchanged.
+- The ticket is `open`, `regressed` or `claimed`, and `port` never changes its status.
+- **Donor.** Only a twin that is `integrated` or `revalidated` is a donor, so a guardrail failure is found once and not copied.
+  - Its source is read from the integration branch.
+  - Among several donors, the first in address order whose source was not yet tried is used.
+- **The text.** It is the donor's function text, from its marker to the next marker (or the end of the file), with the marker naming the ticket.
+  - A comment in it travels with it, a steering comment included.
+- **Pairing.** The two functions' own addresses are paired, then their references by position, as the twin index holds them.
+  - A pair of equal addresses needs no name: both twins refer to the same thing.
+  - Each other address is read as a name from the [symbol map](#symbol-map) on the integration branch.
+  - An address may have a global name, or one private to the function's own unit (`<unit>:<name>`), which is spelled without the unit.
+- **Renaming.** Each donor name is replaced with its recipient name as a whole identifier, and the donor function's name with the recipient's.
+  - A longer identifier that holds the name is left alone, as is any comment or literal.
+  - **A decorated name.** Where the donor's name does not stand in the text as the symbol map spells it, the object file decorates it.
+    - The spelling is then the longest identifier of the text that the donor's name holds, when the recipient's name is the same but for that identifier.
+    - So `_get_c` and `_get_a` are read as `get_c` and `get_a`.
+  - A name found in neither way is replaced nowhere.
+- **Without the reference adapter** the functions have no references in the index, so the body is copied unchanged apart from the function's own name. The command says once on stderr that the adapter is absent.
+- **Where it writes.** A temp worktree of the integration branch holds the unit's source file with the text under the ticket's marker.
+  - Where the file has the marker, the text replaces what stands from it to the next marker.
+  - Where it has none, the text goes in address order: before the first marked function at a higher address, else at the end.
+  - On a byte match the tool commits that one file and starts the ticket's writer branch, `w/<id>`, at the commit. The commit is the tool's, with no model, so it carries no attribution lines.
+  - On any other result it leaves no branch and no file.
+- It builds and compares as [`check`](#check) does, with the same scan, and writes the diff report to `.decomp/check/<ticket id>/port.txt`.
+  - It reads and writes neither the check trail nor the report of `check`, so an [unchanged check](#unchanged-check) is judged as before.
+- It prints one JSON line: `twin` (the donor's id), `result`, `differ_bytes`.
+  - `result` is `bytes-match`, `differ`, `build-fail`, `guardrail`, `gap`, or `name-conflict`.
+  - A port that built adds `report`, and a byte match adds `branch`.
+  - A `guardrail` or `build-fail` prints its message after the line.
+- **A gap** (`gap`): an address that needs a name has none in the symbol map.
+  - The line adds `missing`, the addresses, and nothing is built or written.
+  - The ticket gains the note `gap: a port from twin <id> needs a name in the symbol map for <addresses>`, once.
+  - A gap is not recorded as tried: the port runs again once the map holds the names.
+- **A name conflict** (`name-conflict`): one donor name would become two recipient names, so no renaming can be right.
+  - The line adds `conflict`, which names them, and nothing is built or written.
+  - It is a failed port.
+- **A failed port** (`differ`, `build-fail`, `guardrail`, `name-conflict`) appends a note to the ticket: `port of twin <id>: <result> <n>B`, the bytes differing where the diff ran.
+  - The ticket stays as it was, for a writer, who starts from the twin's source.
+- **Tried once.** Each port that built, and each name conflict, is one record in `ledger/ports.jsonl`.
+  - A second port for the same ticket and donor source is refused as already tried, with exit 1, and builds nothing.
+  - A donor whose source has changed since is a new pair.
+- It also exits 1, building nothing, when:
+  - the ticket has no twins, or none that is audited and integrated with its source on the integration branch
+  - the ticket's status is another than the three above
+  - the branch `w/<id>` exists: a writer's work is never overwritten
+- `port` with no id lists each ready ticket (`open` or `regressed`) that has a donor not yet tried, one per line: `<ticket id> <donor id>`.
+  - It reads the donors' sources from the current checkout, and changes nothing.
+
 ### similar
 
 - `similar <id>` lists matched functions to read as a model for the ticket's, 3 unless `--n` says otherwise.
@@ -311,7 +373,7 @@ Commands with detail link to their section below the table.
 
 - `claim` and `release` take or give back a ticket.
 - `release` also ends the ticket's [background search](#background-search) and drops what it found.
-- `release` also removes the ticket's `check` report and its winning sources.
+- `release` also removes the ticket's `check` and `port` reports and its winning sources.
 
 ### check
 
