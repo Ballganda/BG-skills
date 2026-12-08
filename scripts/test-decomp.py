@@ -3327,14 +3327,6 @@ def test_check_unchanged_carries_the_template_search_fields(base):
            f"the gate is computed now, not copied: {again}")
 
 
-def test_check_unchanged_whatever_category_the_repeat_passes(base):
-    p, builds = logged_project(base)
-    checked(p, "--category", "signedness")
-    again = checked(p, "--category", "register-allocation")
-    expect(again["unchanged"] is True and builds() == 1, f"the category is not an input: {again}")
-    expect([e["category"] for e in trail(p)] == ["signedness"], f"the trail keeps the earlier category: {trail(p)}")
-
-
 def test_check_builds_after_the_source_a_nested_header_or_the_symbol_map_changes(base):
     source = MARK + '#include "outer.h"\nint f(void) { int WRONG_now; return 1; }\n'
     p, builds = logged_project(base, source=source, headers={"outer.h": '#include "inner.h"\n', "inner.h": "/* 1 */\n"})
@@ -3390,17 +3382,59 @@ def test_check_builds_when_the_latest_record_has_no_fingerprint(base):
     expect(builds() == 2 and "unchanged" not in out and len(trail(p)) == 2, f"an older tool's record builds: {out}")
 
 
-def test_check_builds_again_after_a_guardrail_or_build_failure(base):
-    p, builds = logged_project(base, source=MARK + "SYNTAX_ERROR\n")
+# A source the guardrail scan refuses and one the build adapter fails on, with the builds each check of it makes.
+FAILURES = (("guardrail", MARK + "__asm { nop }\n", 0), ("build-fail", MARK + "SYNTAX_ERROR\n", 1))
+
+
+def test_check_unchanged_replays_a_guardrail_or_build_failure(base):
+    for result, source, per_check in FAILURES:
+        p, builds = logged_project(sub(base, result), source=source)
+        first = p.run("check", TID)
+        records = trail(p)
+        again = p.run("check", TID)
+        expect(builds() == per_check, f"{result}: the repeat makes no build adapter call: {builds()}")
+        expect(trail(p) == records and len(records) == 1, f"{result}: the repeat adds no trail record: {trail(p)}")
+        expect(again.returncode == first.returncode, f"{result}: the exit status is the earlier one", again)
+        out = json.loads(again.stdout.splitlines()[0])
+        expect(out["unchanged"] is True and out["result"] == result, f"{result}: the earlier result: {out}")
+        message = first.stdout.splitlines()[1:]
+        expect(message and again.stdout.splitlines()[1:] == message, f"{result}: the stored message is printed again", again)
+
+
+def test_check_force_builds_after_a_guardrail_or_build_failure(base):
+    for result, source, per_check in FAILURES:
+        p, builds = logged_project(sub(base, result), source=source)
+        checked(p)
+        out = checked(p, "--force")
+        expect(out["result"] == result and "unchanged" not in out and len(trail(p)) == 2,
+               f"{result}: --force judges again and records: {out}")
+        expect(builds() == 2 * per_check, f"{result}: --force reaches the build adapter again: {builds()}")
+
+
+def test_check_unchanged_says_a_different_category_was_not_updated(base):
+    p, builds = logged_project(base)
+    checked(p, "--category", "signedness")
+    for args in ((), ("--category", "signedness")):
+        again = checked(p, *args)
+        expect("category" not in again["note"], f"no other category was passed: {again}")
+    again = checked(p, "--category", "register-allocation")
+    expect(again["unchanged"] is True and builds() == 1, f"the category is not an input: {again}")
+    expect("category was not updated" in again["note"] and "signedness" in again["note"],
+           f"the writer is told the category stays: {again}")
+    expect([e["category"] for e in trail(p)] == ["signedness"], f"the trail keeps the earlier category: {trail(p)}")
+
+
+def test_check_unchanged_repeats_leave_the_gate_closed_where_real_attempts_open_it(base):
+    p, builds = logged_project(sub(base, "repeats"))
     checked(p)
-    out = checked(p)
-    expect(out["result"] == "build-fail" and "unchanged" not in out and builds() == 2 and len(trail(p)) == 2,
-           f"a build failure builds again: {out}")
-    p.write(SOURCE, MARK + "__asm { nop }\n")
-    checked(p)
-    out = checked(p)
-    expect(out["result"] == "guardrail" and "unchanged" not in out and len(trail(p)) == 4,
-           f"a guardrail refusal is judged again: {out}")
+    for _ in range(3):
+        out = checked(p)
+        expect(out["unchanged"] is True and out["search_open"] is False, f"a repeat is no attempt: {out}")
+    p, builds = logged_project(sub(base, "attempts"))
+    for n in range(3):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+    expect(out["search_open"] is True and builds() == 3, f"three real attempts with no fall open it: {out}")
 
 
 def test_verify_rebuilds_whatever_the_check_trail_holds(base):

@@ -1483,11 +1483,11 @@ def input_fingerprint(t, compiler, tree):
 def unchanged_check(tid, fingerprint, report):
     """The ticket's latest `check` record when its result still stands, else None.
 
-    It stands when it holds a compared result, was made from these inputs, and the report on disk is the
-    one it left: a check that was killed leaves another. A record without a fingerprint never stands.
+    It stands, whatever its result, when it was made from these inputs and the report on disk is the one it
+    left: a check that was killed leaves another. A record without a fingerprint never stands.
     """
     last = next((r for r in reversed(trail(tid)) if r["by"] == "check"), {})
-    stands = (last.get("fingerprint") == fingerprint and last["result"] in ("bytes-match", "differ")
+    stands = (last.get("fingerprint") == fingerprint
               and report.is_file() and file_sha(report) == last.get("report_sha256"))
     return last if stands else None
 
@@ -1508,16 +1508,19 @@ def cmd_check(a):
     fingerprint = input_fingerprint(t, compiler, os.getcwd())
     last = None if a.force else unchanged_check(t["id"], fingerprint, report)
     if last:  # nothing is built or recorded, so it is no attempt
-        print_check(t, last["result"], last["differ_bytes"], report, unchanged=True,
-                    note="nothing that decides the result changed since the last check, so nothing was built "
-                         "or recorded: make a change or stop")
+        note = "nothing that decides the result changed since the last check, so nothing was built or recorded: "                "make a change or stop"
+        if a.category and a.category != last["category"]:  # a category belongs to the attempt that read it
+            note += f". The category was not updated: that check's stays {last['category'] or 'unset'}"
+        print_check(t, last["result"], last["differ_bytes"], report, unchanged=True, note=note)
+        if last.get("message"):
+            print(last["message"])
         return
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(b"")
     result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report))
     category = "" if result == "bytes-match" else a.category or ("build-fail" if result == "build-fail" else "")
     append_trail(t["id"], "check", result, n, category, fingerprint=fingerprint,
-                 report_sha256=file_sha(report) if report.is_file() else None)
+                 report_sha256=file_sha(report) if report.is_file() else None, message=log)
     print_check(t, result, n, report)
     if log:
         print(log)

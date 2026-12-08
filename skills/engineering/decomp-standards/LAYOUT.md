@@ -305,12 +305,15 @@ A `check` whose inputs are those of the earlier one builds nothing.
 - The category is not part of it.
 - The check is unchanged when all of these hold:
   - the fingerprint equals that of the ticket's latest `check` record on this machine
-  - that record's `result` is `bytes-match` or `differ` (a `guardrail` or `build-fail` result builds again)
   - the diff report on disk is the one that check left
 - It then runs no adapter for the build or the diff, and adds nothing to the check trail.
 - It prints the earlier `result`, `differ_bytes` and `report`, with the same exit status.
+- Every result is replayed this way, `guardrail` and `build-fail` included.
+- A replayed `guardrail` or `build-fail` prints that check's stored message again, after the JSON line.
 - `search_open` and `search_reason` are computed as usual.
 - It adds `unchanged: true`, and a `note` telling the writer to make a change or stop.
+- A `--category` that differs from the earlier check's updates nothing, and the `note` says it was not updated.
+- A category is the reading of a difference, so it stays with the attempt that produced the difference.
 
 ### search
 
@@ -974,6 +977,7 @@ The summary is one JSON line, capped at about 600 tokens, that never holds candi
 - The committed ledger still gets one record per writer return, through `verify`.
 - Fields: `unix`, `ticket`, `by` (`check` or `search`), `result`, `differ_bytes`, `category`.
 - A `check` record also holds `fingerprint`, its [input fingerprint](#unchanged-check), and `report_sha256`, the hash of the diff report it left.
+- A `check` record also holds `message`, the text printed after its JSON line (empty on `bytes-match` and `differ`), which an unchanged check prints again.
 - A record without a `fingerprint` (an older tool's) never makes a check unchanged.
 - A `check` records the `--category` it was given, `build-fail` when the build failed and none was given, and no category on a match.
 - A template round records its best candidate's `result` and `differ_bytes`, and the category of the attempt before it.
