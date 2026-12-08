@@ -42,6 +42,12 @@ Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is 
 
 A group is exact: same size, same bytes once the address operands are masked, and the same kinds of reference in the same places. The masking comes from the project's optional reference adapter. Without that adapter, only byte-identical functions of equal size are twins. The command changes no project file; its index stays on your machine.
 
+## Dossier
+
+The `dossier` command prints one record for one ticket, so a writer does not rebuild by hand what the tool already knows. It lists every call, jump and data reference in instruction order with its name from the symbol map, the strings the function reads, its twins and closest solved functions, the last check, whether template search is open, and the latest note. `--gaps` prints only the references the symbol map cannot name, which are the addresses to repair.
+
+References and strings come from the optional reference adapter; without it they read `unavailable` and the rest of the record is printed. The record holds no decompiler pseudocode, and types, fields and calling conventions are still the writer's to recover. The command builds nothing and changes no project file.
+
 ## Template search
 
 A **template** is a unit's source with choice points, each listing alternative spellings of the text at that place. The layout documents its grammar: the macros (`PERM_GENERAL`, `PERM_VAR`, `PERM_ONCE`, `PERM_INT`, `PERM_LINESWAP`, `PERM_IGNORE`), a paired form of `PERM_VAR` that makes two places vary under one choice, a label and kind per choice point, a likelihood per alternative, and the limits the tool enforces. Searches on one machine share a pool of compile slots, sample a template too large for one block from the alternatives' likelihoods, and learn across rounds (mutation and crossover of the best earlier candidates, project history, advice to stop). A **gate**, computed from the ticket's size tier and its check trail, decides when a writer may start one.

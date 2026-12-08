@@ -170,6 +170,7 @@ Commands with detail link to their section below the table.
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
 | `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
 | `twins [<id>]` | List the groups of twin functions, or one ticket's group. See [twins](#twins) |
+| `dossier <id> [--gaps]` | Print what the tool knows about one ticket, or only its unresolved references. See [dossier](#dossier) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
@@ -193,7 +194,7 @@ Commands with detail link to their section below the table.
 
 - `inventory`, `disasm`, `refs`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
 - `check`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
-- `twins` and `similar` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
+- `twins`, `similar`, and `dossier` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -278,6 +279,28 @@ Commands with detail link to their section below the table.
 - The candidates are the tickets `ledger/matches.jsonl` names that are still matched. No other ticket file is read.
 - A matched function whose ticket or expected bytes cannot be read is left out.
 - It prints nothing when no matched function is left, or when the ticket has no expected bytes.
+
+### dossier
+
+- `dossier <id>` prints one JSON object on one line, with these fields in this order:
+  - `id`, `unit`, `address`, `size`, `tier`, `status`: the ticket's.
+  - `compiler`: the tool name `decomp.json` gives for the unit's compiler, or `null` when it names none.
+  - `unresolved`: how many of the references have no name.
+  - `references`: in instruction order, each `{"offset", "kind", "target", "name"}`, as the [reference adapter](#adapters) reports them, with `name` from the [symbol map](#symbol-map) or `null`.
+  - `strings`: each `data` reference the adapter gave a `text`, as `{"offset", "target", "text"}`, the text without its surrounding white space.
+  - `twins`: the ticket's [twin](#twins) group, itself included, each `{"id", "status"}`. Empty when it has no twins.
+  - `similar`: the functions [`similar`](#similar) lists, each `{"closeness", "id", "size", "source", "twin"}`.
+  - `last_check`: `{"result", "category", "differ_bytes", "report"}` of the ticket's latest `check` in the [check trail](#check-trail), or `null`. `category` is `null` when none was given, `report` when the report is gone.
+  - `search_open` and `search_reason`: the [gate](#the-gate), as `check` prints it.
+  - `notes`: `{"count", "latest"}` of the ticket's attempt notes.
+- A reference has a name when the symbol map holds its target's address under a global name or one private to the ticket's unit. A global name comes first.
+- Without a `reference` key, `unresolved`, `references`, and `strings` are `"unavailable"`, and every other field is printed.
+- `dossier <id> --gaps` prints only the unresolved references, one line each: `<target> <offset> <kind>`.
+  - No output and exit 0 means there are none.
+  - Without a `reference` key it prints nothing on stdout, says on stderr that they cannot be listed, and exits 0.
+- It takes references and twins from the [twin index](#twins).
+- It builds nothing and changes no project file. All it may write is this machine's cache under `.decomp/`.
+- It exits 1 for a ticket that names no in-scope function of `inventory.json`.
 
 ### next
 
@@ -1161,7 +1184,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `similar`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `similar`, `dossier`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.
@@ -1215,6 +1238,8 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - `offset` is the operand's byte offset in the function, a whole number.
   - `kind` is `call`, `jump`, or `data`.
   - `target` is the address the operand refers to, resolved (never a displacement), written the way `inventory.json` writes an address.
+  - A reference may add `text`, a JSON string, where its target holds a string. [`dossier`](#dossier) shows it for `data` references. An adapter that never prints it passes the pipeline check.
+  - The [twin index](#twins) keeps the text with the reference, so an adapter that starts to print it needs the index built again.
   - Exit nonzero on failure.
 - **link** (`{plan}`, `{out}`): links one whole file with the contract's linker and linker flags and writes it to `{out}`.
   - `{plan}` is a JSON file: `{"objects": [{"unit", "source", "obj", "functions": [{"id", "address", "offset", "size"}]}], "blocks": [{"offset", "size"}], "output"}`.
@@ -1231,7 +1256,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 
 ## Symbol map
 
-`symbols.json` is one JSON object. The tool passes its path to the `diff` adapter and reads nothing in it, so these are the conventions the adapter and `decomp-reference` share:
+`symbols.json` is one JSON object. The tool passes its path to the `diff` adapter, and reads it only to name the references of a [`dossier`](#dossier). These are the conventions the adapter and `decomp-reference` share:
 
 - **Global symbol**: its name as the object file spells it, to its address in the original: `{"_memcpy": "0x00412340"}`. An address is written the way `inventory.json` writes it, prefix included.
 - **Symbol private to a unit** (a `static`, a compiler-generated label): `<unit>:<name>`, so two units' statics of the same name do not collide: `{"u0007:helper": "0x00418A10"}`.
