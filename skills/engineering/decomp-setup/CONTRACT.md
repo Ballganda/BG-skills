@@ -40,6 +40,7 @@ Each heading carries one tag. `[needs IDENTIFY]` means its answers depend on the
 
 ## Matching [needs IDENTIFY]
 - Diff adapter and the tool under it, and the address width that tool prints (8 or 16 digits). Where template search is allowed: that its result carries `first_differ` and `function_sha256`.
+- Reference adapter (`reference` in `decomp.json`, optional) and the tool under it, or none and why the format's disassembler cannot supply it. Given a function's expected bytes and address it prints `{"masked_sha256": "...", "references": [{"offset": N, "kind": "call|jump|data", "target": "<address>"}]}`: the hash of the bytes with every operand that encodes another symbol's address zeroed, and those references in order.
 - Link adapter and the linker flags under it, or the link marked unavailable: the reason (the format or linker cannot place raw blocks at fixed positions, or cannot reproduce the headers), the evidence for it, and that `decomp.json`'s `link_unavailable` holds the reason. There is no patched-original fallback.
 - Relocation policy: the default in `decomp-standards`' layout, or a named departure with its ADR.
 - Symbol map: what `inventory` seeds it with for this format, and the relocation types the `diff` adapter resolves.
@@ -67,5 +68,6 @@ Each heading carries one tag. `[needs IDENTIFY]` means its answers depend on the
 ## Pipeline check [needs IDENTIFY]
 - The link from raw blocks alone, with no source unit, reproduces the original's hash (or the link is marked unavailable above).
 - Where template search is allowed: for a build known to differ, the diff result carries `first_differ` and `function_sha256`, and the report holds more than its header line.
+- Where the contract has a reference adapter: it reports one known reference of one function.
 - Each check, the command, its result, and the Unix time it passed.
 ```
