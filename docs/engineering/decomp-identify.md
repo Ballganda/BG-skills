@@ -2,7 +2,7 @@
 
 `decomp-identify` works out what built a binary: its format, architecture, compiler, compiler version, and build flags. It writes the investigation to `IDENTIFY.md` in the decomp project, with ranked candidates, a probe for each, and the exact toolchain a matching build needs.
 
-Every conclusion rests on evidence it observed and can show you. It keeps **facts** (a command and its output) apart from **inferences** (a conclusion that names its facts and carries a confidence of `high`, `medium`, or `low`), and never passes one off as the other. The stakes are why: in a byte-for-byte decomp a wrong compiler makes every later attempt worthless, and you usually do not know the compiler yourself, so the skill hands you evidence to decide from rather than a guess to trust.
+Every conclusion rests on evidence it observed and can show you. It marks each statement as **observed** (a command and its output), measured by a **probe** (an experiment it ran, with its counts), or **inferred** (a conclusion that names its facts and carries a confidence of `high`, `medium`, or `low`), and never passes an inference off as a fact. The stakes are why: in a byte-for-byte decomp a wrong compiler makes every later attempt worthless, and you usually do not know the compiler yourself, so the skill hands you evidence to decide from rather than a guess to trust.
 
 ## When to reach for it
 
@@ -19,7 +19,7 @@ Reach for it when a decomp target's toolchain is unknown or in doubt:
 
 ## Prerequisites
 
-It writes `IDENTIFY.md` into the decomp project folder, so it needs that folder and the target's path. Probes need the candidate toolchain installed; without it, a probe is listed for later rather than run.
+It writes `IDENTIFY.md` into the decomp project folder, so it needs that folder and the target's path. Probes need the candidate toolchain installed, and the library-source probe needs that library's source on the machine; without them, a probe is listed for later rather than run.
 
 ## Evidence, not a verdict
 
@@ -27,7 +27,15 @@ The skill reads the binary only. It works through every **signal** its format ca
 
 From the signals it ranks **candidates**, each a compiler version plus a flag set with the evidence for it and against it. Each candidate gets a **probe**: the cheapest experiment that would confirm or kill it, such as compiling a snippet with the candidate and comparing its prologue to the target's. A statically linked runtime is dated by a probe too: its functions are compared with the static runtime libraries of the candidate toolset and the SDK. When only a neighbour version is installed, a probe on it counts as partial evidence, labelled with that version.
 
-`IDENTIFY.md` then carries three things the rest of the decomp project depends on:
+## Proof on whole functions
+
+A snippet shows one idiom. When the binary holds a third-party library with public source (a version string, a copyright banner, or known constant tables give it away), the **library-source probe** goes further: it compiles that version's unmodified source with each installed candidate and compares every resulting function with the target's, ignoring the addresses that move with the link. You get a count per candidate: functions compared, functions equal, and which ones.
+
+A candidate that reproduces most of a library is strong evidence for the compiler and for that library's flags. It says less about the flags of the program's own code, because a library is often built separately, so a library result alone never raises the confidence for that code.
+
+## What the project reads from it
+
+`IDENTIFY.md` also carries what the rest of the decomp project depends on:
 
 | Section | What it feeds |
 | --- | --- |
@@ -54,7 +62,8 @@ The candidate says so, with `medium` or `low` confidence and the probe that woul
 
 ## It's working if
 
-- Every claim in `IDENTIFY.md` either quotes a command and its output, or names the facts it rests on and a confidence.
+- Every claim in `IDENTIFY.md` is marked observed, probe, or inferred: it quotes a command and its output, or names the facts it rests on and a confidence.
+- Every library found in the binary has a count of functions matched per candidate, or a listed probe saying which source to fetch and from where.
 - Signals that were looked for and not found are listed as absent, not left out.
 - Every candidate comes with a probe you could run.
 - Each required tool has a status on your machine: installed with its version string, wrong version, or missing.
