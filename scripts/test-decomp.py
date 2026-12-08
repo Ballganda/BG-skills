@@ -3170,7 +3170,7 @@ def test_a_repeat_round_changes_no_record_of_the_adapter_notices(base):
 
 GATE_OPENS = ("register-allocation", "statement-order", "expression-shape")
 GATE_CLOSES = ("reference-gap", "data-layout", "calling-convention", "optimization", "unit-order", "build-fail")
-ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256"}
+ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256", "debt"}
 
 
 def trail(p):
