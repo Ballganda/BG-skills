@@ -47,6 +47,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - `toolchain/` and `downloads/`.
 - Locks.
 - `link/`: the linked binary.
+- `twins.json`: the twin index of [`twins`](#twins).
 - `trail.jsonl`: the [check trail](#check-trail).
 - `perf.jsonl`: the [performance log](#performance-log).
 - `check/<ticket id>/diff.txt`: the diff report of the ticket's last `check`.
@@ -166,6 +167,7 @@ Commands with detail link to their section below the table.
 | `inventory [--redo]` | Run the `inventory` adapter, after the full `doctor` checks. See [inventory](#inventory) |
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
 | `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
+| `twins [<id>]` | List the groups of twin functions, or one ticket's group. See [twins](#twins) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
@@ -189,6 +191,7 @@ Commands with detail link to their section below the table.
 
 - `inventory`, `disasm`, `refs`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
 - `check`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `twins` runs the `doctor` checks only when it builds its index with the reference adapter, skips them the same way, and requires no compiler.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -240,6 +243,26 @@ Commands with detail link to their section below the table.
 - It exits 1, naming the reference adapter, when the adapter fails or its output is not the expected shape.
 - `--expect <offset> <kind> <target>` also exits 1 unless that reference is among those reported. The pipeline check proves the adapter this way.
 - Without a `reference` key it says there is no reference adapter and exits 0. With `--expect` it exits 1 instead.
+
+### twins
+
+- **Twins** are in-scope functions that are the same code apart from the addresses they call and read.
+- A **group** is every in-scope function of `inventory.json` with the same size, the same masked hash, and the same kinds of reference at the same offsets, as the [reference adapter](#adapters) reports them.
+  - It is exact: there is no closeness threshold.
+  - A function alone in its group has no twins.
+  - An out-of-scope function is in no group.
+- Without a `reference` key, twins are functions of equal size and equal bytes, and the command says once on stderr that the reference adapter is absent.
+- `twins` lists the groups, most members first, then the larger function size.
+  - One line per group: `<size>B <n> members <m> matched: <id> <id> ...`, the ids in address order.
+  - A member is counted as matched while its ticket is `matched`, `integrated`, or `revalidated`.
+  - With no group it prints `no twins`.
+- `twins <id>` lists that ticket's group only, or `<id> has no twins`.
+  - It exits 1 for an id that names no in-scope function.
+- It changes no project file.
+- **The twin index** is `.decomp/twins.json`: on this machine only, never committed, shared by every worktree.
+  - It is built on first use, from `expected/` and one adapter call per in-scope function.
+  - It is built again when `inventory.json` or the `reference` command changes.
+  - An edit inside the adapter's script leaves the command as it was: delete the file to build the index again.
 
 ### next
 
@@ -1094,7 +1117,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.

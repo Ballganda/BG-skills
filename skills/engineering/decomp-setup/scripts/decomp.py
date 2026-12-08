@@ -157,6 +157,16 @@ def function_keys(functions):
     return keys
 
 
+def ticket_address(address):
+    """An inventory address as a ticket writes it: a plain one in eight hex digits, any other as it is."""
+    return f"0x{int(address, 16):08X}" if HEX.fullmatch(address) else address
+
+
+def expected_path(f):
+    """The file of an inventory function's original bytes."""
+    return f.get("expected") or f"expected/{f['key']}.bin"
+
+
 def read_inventory():
     """The one reader of inventory.json: its units and functions, each function with its `key` and ticket `id` set."""
     inv = json.loads((ROOT / "inventory.json").read_text(encoding="utf-8"))
@@ -1136,15 +1146,13 @@ def cmd_gen_tickets(a):
     units = {u["id"]: u for u in inv["units"]}
     made = kept = 0
     for f in inv["functions"]:
-        key = f["key"]
         if f["scope"] != "in":
             continue
         tid = f["id"]
-        plain = HEX.fullmatch(f["address"])
         fields = {
-            "id": tid, "unit": f["unit"], "address": f"0x{int(f['address'], 16):08X}" if plain else f["address"],
+            "id": tid, "unit": f["unit"], "address": ticket_address(f["address"]),
             "size": f["size"], "tier": tier(f["size"]), "source": units[f["unit"]]["source"],
-            "expected": f.get("expected") or f"expected/{key}.bin", "status": "open", "claimed_by": "", "claimed_at": "",
+            "expected": expected_path(f), "status": "open", "claimed_by": "", "claimed_at": "",
         }
         body = "## Notes\n"
         if ticket_path(tid).exists():
@@ -1300,8 +1308,7 @@ def find_function(name):
     found = found or [f for f in functions if same_address(f["address"]) == same_address(name)]
     if len(found) != 1:
         die(f"no one function is named {name}: {', '.join(f['id'] for f in found) or 'inventory.json holds none'}")
-    f = found[0]
-    return dict(f, expected=f.get("expected") or f"expected/{f['key']}.bin")
+    return dict(found[0], expected=expected_path(found[0]))
 
 
 def cmd_refs(a):
@@ -1322,6 +1329,77 @@ def cmd_refs(a):
             die(f"the reference adapter does not report the {kind} at offset {offset} to {target} in {t['id']}; "
                 f"it reports {json.dumps(out['references'])}")
     print(json.dumps(out))
+
+
+# ---------- twins ----------
+
+def twin_index_path():
+    """The twin index: on this machine only, under .decomp/, shared by every worktree and never committed."""
+    return checkout_dir() / "twins.json"
+
+
+def twin_index():
+    """Every in-scope function by id, in address order: its size, masked hash and references.
+
+    Without a reference adapter the hash is that of the bytes as they are, and there are no references.
+    The kept index is used while inventory.json and the adapter's command are the ones it was built from.
+    """
+    command = CFG.get("reference") or ""
+    stamp = {"inventory": sha((ROOT / "inventory.json").read_bytes()), "reference": command}
+    path = twin_index_path()
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        if kept["stamp"] == stamp:
+            return kept["functions"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    mine = sorted((f for f in read_inventory()["functions"] if f["scope"] == "in"),
+                  key=lambda f: address_order(f["address"]))
+    environment = doctor(full=False, need=tools_needed([])) if command else None  # no compiler is run here
+    functions = {}
+    for f in mine:
+        t = dict(f, address=ticket_address(f["address"]), expected=expected_path(f))
+        if not (ROOT / t["expected"]).is_file():
+            die(f"{f['id']} has no expected bytes at {t['expected']}")
+        if command:
+            answer = read_references(environment, t)
+        else:
+            answer = {"masked_sha256": file_sha(ROOT / t["expected"]), "references": []}
+        functions[f["id"]] = {"size": f["size"], "masked_sha256": answer["masked_sha256"],
+                              "references": answer["references"]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"stamp": stamp, "functions": functions}), encoding="utf-8")
+    os.replace(tmp, path)
+    return functions
+
+
+def twin_groups(index):
+    """The groups of two or more twins, each a list of ids in address order, the largest group first.
+
+    Twins have the same size, the same masked hash, and the same kinds of reference at the same offsets.
+    """
+    groups = {}
+    for tid, f in index.items():
+        layout = tuple((r["offset"], r["kind"]) for r in f["references"])
+        groups.setdefault((f["size"], f["masked_sha256"], layout), []).append(tid)
+    return sorted((g for g in groups.values() if len(g) > 1), key=lambda g: (-len(g), -index[g[0]]["size"]))
+
+
+def cmd_twins(a):
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    groups = twin_groups(index)
+    if a.id:
+        if a.id not in index:
+            die(f"inventory.json has no in-scope function {a.id}")
+        groups = [g for g in groups if a.id in g]
+    if not groups:
+        print(f"{a.id} has no twins" if a.id else "no twins")
+    for g in groups:
+        matched = sum(ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in MATCHED for tid in g)
+        print(f"{index[g[0]]['size']}B {len(g)} members {matched} matched: {' '.join(g)}")
 
 
 # ---------- check trail and the template-search gate ----------
@@ -6309,6 +6387,7 @@ def main():
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
     x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
     x.set_defaults(f=cmd_refs)
+    x = s.add_parser("twins"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_twins)
     x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category"); x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
     x.add_argument("--category"); x.add_argument("--branch"); x.add_argument("--template-round", action="store_true")

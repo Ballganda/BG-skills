@@ -1499,6 +1499,136 @@ def test_contract_keys_lists_the_reference_adapter_as_optional(base):
     expect("optional key `reference`" in r.stderr, "the reference adapter should be listed as optional", r)
 
 
+# ---- twins ----
+
+def twins_project(base, functions, reference=True, **kw):
+    """A project whose inventory and expected/ hold `functions`: address to its bytes, or to a dict with
+    `bytes` and any inventory or ticket field to change (`scope`, `size`, `status`)."""
+    p = refs_project(base, config=None if reference else {"reference": ""}, **kw)
+    set_functions(p, functions)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "inventory")
+    return p
+
+
+def set_functions(p, functions):
+    listed_functions = []
+    for address, f in functions.items():
+        f = f if isinstance(f, dict) else {"bytes": f}
+        size, scope = f.get("size", 37), f.get("scope", "in")
+        listed_functions.append({"address": f"0x{address:08X}", "size": size, "unit": UNIT, "scope": scope})
+        (p.root / "expected" / f"{address:08X}.bin").write_bytes(f["bytes"])
+        if scope == "in":
+            add_ticket(p, UNIT, f"{address:08X}", "SMALL", size, f"0x{address:08X}", f.get("status", "open"))
+    p.write("inventory.json", json.dumps({"units": [], "functions": listed_functions}))
+
+
+def tid_at(address):
+    return f"{UNIT}-{address:08X}"
+
+
+def group_line(size, matched, *addresses):
+    return f"{size}B {len(addresses)} members {matched} matched: {' '.join(map(tid_at, addresses))}"
+
+
+def caller(target, data=0x00500000):
+    return fn_bytes(b"\x55", ("call", target), ("data", data))
+
+
+def getter(data):
+    return fn_bytes(b"\x56", ("data", data))
+
+
+# Two callers apart from their addresses, three getters (one matched), and one function like no other.
+TWIN_SET = {0x401000: caller(0x402000), 0x401100: caller(0x402100, 0x500004),
+         0x401200: getter(0x500008), 0x401300: {"bytes": getter(0x50000C), "status": "integrated"},
+         0x401400: getter(0x500010), 0x401500: fn_bytes(b"\x57")}
+
+
+def test_twins_lists_the_groups_largest_first_with_size_members_and_matched(base):
+    p = twins_project(base, TWIN_SET)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [
+        group_line(37, 1, 0x401200, 0x401300, 0x401400), group_line(37, 0, 0x401000, 0x401100)],
+        "two groups, the larger first, and no line for the function alone", r)
+    expect("reference adapter" not in r.all, "the adapter is present, so nothing is said of its absence", r)
+
+
+def test_twins_of_a_ticket_lists_its_group_only(base):
+    p = twins_project(base, TWIN_SET)
+    r = p.run("twins", tid_at(0x401100))
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401100)], "its group only", r)
+    r = p.run("twins", tid_at(0x401500))
+    expect(r.returncode == 0 and r.stdout.strip() == f"{tid_at(0x401500)} has no twins", "alone in its group", r)
+    r = p.run("twins", tid_at(0x409999))
+    expect(r.returncode == 1 and tid_at(0x409999) in r.stderr, "an unknown id is refused", r)
+
+
+def test_twins_keeps_apart_functions_whose_references_or_size_differ(base):
+    digest = sha(b"masked")
+
+    def answer(kind, offset=2):
+        return json.dumps({"masked_sha256": digest, "references": [
+            {"offset": offset, "kind": kind, "target": "0x00402000"}]}).encode()
+
+    echo = "import sys\nprint(open(sys.argv[1]).read())\n"
+    p = twins_project(base, {0x401000: answer("call"), 0x401100: answer("jump"), 0x401200: answer("call", 3),
+                             0x401300: {"bytes": answer("call"), "size": 41}, 0x401400: answer("call")})
+    p.write("tools/refs.py", echo)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401400)],
+           "one masked hash, but another kind, offset or size is another group", r)
+
+
+def test_twins_puts_no_out_of_scope_function_in_a_group(base):
+    p = twins_project(base, {0x401000: getter(0x500000), 0x401100: {"bytes": getter(0x500004), "scope": "library"},
+                             0x401200: getter(0x500008)})
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401200)], "in scope only", r)
+    expect(len(ref_calls(p)) == 2, f"the adapter runs on the in-scope functions: {ref_calls(p)}", r)
+    r = p.run("twins", tid_at(0x401100))
+    expect(r.returncode == 1 and tid_at(0x401100) in r.stderr, "an out-of-scope function has no group", r)
+
+
+def test_twins_without_the_adapter_are_the_byte_identical_functions(base):
+    p = twins_project(base, {0x401000: caller(0x402000), 0x401100: caller(0x402000), 0x401200: caller(0x402100),
+                             0x401300: getter(0x500000), 0x401400: getter(0x500000),
+                             0x401500: {"bytes": getter(0x500000), "size": 41}}, reference=False)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [
+        group_line(37, 0, 0x401000, 0x401100), group_line(37, 0, 0x401300, 0x401400)], "equal size and bytes only", r)
+    expect(r.all.count("no reference adapter") == 1, "the absence is stated once", r)
+    r = p.run("twins")
+    expect(r.all.count("no reference adapter") == 1 and not ref_calls(p), "stated once again, from the index", r)
+
+
+def test_twins_runs_the_adapter_again_only_when_the_inventory_or_command_changes(base):
+    p = twins_project(base, TWIN_SET)
+    first = p.run("twins")
+    expect(first.returncode == 0 and len(ref_calls(p)) == 6, f"one call per function: {ref_calls(p)}", first)
+    r = p.run("twins")
+    expect(r.stdout == first.stdout and len(ref_calls(p)) == 6, f"the index answers: {ref_calls(p)}", r)
+    expect(p.git("status", "--porcelain") == "", "no project file is changed", r)
+    set_functions(p, TWIN_SET | {0x401600: getter(0x500014)})
+    r = p.run("twins", tid_at(0x401600))
+    expect(r.stdout.splitlines() == [group_line(37, 1, 0x401200, 0x401300, 0x401400, 0x401600)], "rebuilt", r)
+    expect(len(ref_calls(p)) == 13, f"a changed inventory runs the adapter again: {len(ref_calls(p))}", r)
+    config = json.loads((p.root / "decomp.json").read_text())
+    p.write("decomp.json", json.dumps(dict(config, reference=REFS_CMD + " v2")))
+    r = p.run("twins")
+    expect(r.returncode == 0 and len(ref_calls(p)) == 20, f"a changed command runs it again: {len(ref_calls(p))}", r)
+    p.write("decomp.json", json.dumps(dict(config, reference="")))
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout == "no twins\n" and len(ref_calls(p)) == 20,
+           "with the adapter gone, its index is not read", r)
+
+
+def test_twins_stops_on_a_target_that_is_not_accepted(base):
+    p = twins_project(base, TWIN_SET, target=STORE)
+    r = p.run("twins")
+    expect(r.returncode == ENV_EXIT and not ref_calls(p), "a wrong target should exit 6 and run no adapter", r)
+
+
 # ---- locks ----
 
 def test_a_claim_in_one_worktree_holds_in_every_other(base):
