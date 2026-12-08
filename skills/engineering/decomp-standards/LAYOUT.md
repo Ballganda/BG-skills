@@ -167,7 +167,7 @@ Commands with detail link to their section below the table.
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
-| `check <id> [--category <c>]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
+| `check <id> [--category <c>] [--force]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
 | `search <id> <template file>` | One template round: try every candidate of a template, report the closest. See [search](#search) |
 | `search <id> --stop` | Stop the ticket's background search. See [search](#search) |
 | `search <id> --detail '<choice code>'` | Print one candidate of the ticket's last round. See [search](#search) |
@@ -245,7 +245,8 @@ Commands with detail link to their section below the table.
 
 - It is the writer's loop: build and diff in the current worktree.
 - It records nothing in the ledger.
-- It appends one record to the [check trail](#check-trail).
+- It appends one record to the [check trail](#check-trail), unless it is [unchanged](#unchanged-check).
+- `--force` builds even when the check would be unchanged.
 - `--category` is the writer's reading of the first difference, one of the mismatch categories.
 - Any other category is refused before anything runs.
 - It prints one JSON line with these fields:
@@ -254,8 +255,28 @@ Commands with detail link to their section below the table.
   - `report`: the path of the diff report, `.decomp/check/<ticket id>/diff.txt`
   - `search_open`: whether [the gate](#the-gate) is open for this ticket
   - `search_reason`
-- The report path is one per ticket: each `check` of the ticket replaces the report.
+- The report path is one per ticket: each `check` of the ticket that builds replaces the report.
 - The file exists after every `check`, and is empty when the diff did not run (a guardrail refusal, a build failure).
+
+#### Unchanged check
+
+A `check` whose inputs are those of the earlier one builds nothing.
+
+- The input fingerprint is one hash over what decides the result:
+  - the unit's source text, and every project header it includes, directly or through another header
+  - the symbol map, the ticket's expected file and address
+  - the unit's compiler, and the commands and rules in `decomp.json`
+  - every file under `tools/`, so a changed adapter script builds
+  - the machine's environment stamp (`toolchain.json`, the target, and the tools' files)
+- The category is not part of it.
+- The check is unchanged when all of these hold:
+  - the fingerprint equals that of the ticket's latest `check` record on this machine
+  - that record's `result` is `bytes-match` or `differ` (a `guardrail` or `build-fail` result builds again)
+  - the diff report on disk is the one that check left
+- It then runs no adapter for the build or the diff, and adds nothing to the check trail.
+- It prints the earlier `result`, `differ_bytes` and `report`, with the same exit status.
+- `search_open` and `search_reason` are computed as usual.
+- It adds `unchanged: true`, and a `note` telling the writer to make a change or stop.
 
 ### search
 
@@ -913,14 +934,16 @@ The summary is one JSON line, capped at about 600 tokens, that never holds candi
 
 ### Check trail
 
-`.decomp/trail.jsonl` holds one JSON line per `check` run and per template round.
+`.decomp/trail.jsonl` holds one JSON line per `check` run that is not [unchanged](#unchanged-check), and per template round.
 
 - It is for this machine only: it is never committed, and every worktree of the checkout shares it.
 - The committed ledger still gets one record per writer return, through `verify`.
 - Fields: `unix`, `ticket`, `by` (`check` or `search`), `result`, `differ_bytes`, `category`.
+- A `check` record also holds `fingerprint`, its [input fingerprint](#unchanged-check), and `report_sha256`, the hash of the diff report it left.
+- A record without a `fingerprint` (an older tool's) never makes a check unchanged.
 - A `check` records the `--category` it was given, `build-fail` when the build failed and none was given, and no category on a match.
 - A template round records its best candidate's `result` and `differ_bytes`, and the category of the attempt before it.
-- A run that exits 6, a refused `check` or `search`, and a `search` round marked `repeat`, add nothing.
+- A run that exits 6, a refused `check` or `search`, an unchanged `check`, and a `search` round marked `repeat`, add nothing.
 
 ### Adapter notices
 

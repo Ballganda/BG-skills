@@ -2967,9 +2967,12 @@ def trail(p):
     return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
 
+ATTEMPT = itertools.count(1)  # numbers each source check_with writes, so no check repeats an earlier one's inputs
+
+
 def check_with(p, wrong, *args):
     """Run `check` on a unit the search fake scores at 2 * wrong differing bytes. Returns its parsed JSON line."""
-    p.write(SOURCE, MARK + "int f(void) { " + "int WRONG; " * wrong + "return 1; }\n")
+    p.write(SOURCE, MARK + "int f(void) { " + "int WRONG; " * wrong + f"return 1; }} /* {next(ATTEMPT)} */\n")
     r = p.run("check", TID, *args)
     expect(r.returncode == 0, "check should run", r)
     return json.loads(r.stdout.splitlines()[0])
@@ -3000,6 +3003,150 @@ def test_check_refuses_a_category_outside_the_mismatch_list(base):
     expect(r.returncode == 1 and "unknown category bogus" in r.stderr and "register-allocation" in r.stderr,
            "check should refuse the category and list the real ones", r)
     expect(trail(p) == [], "a refused check leaves no trail record")
+
+
+# ---------- check on unchanged inputs ----------
+
+# Logs each build outside the tree, then fails on SYNTAX_ERROR or copies the source into the object.
+LOGGED_BUILD_PY = """import sys
+open(sys.argv[3], "a").write("built" + chr(10))
+text = open(sys.argv[1]).read()
+if "SYNTAX_ERROR" in text:
+    sys.exit("error C2143: syntax error")
+open(sys.argv[2], "w").write(text)
+"""
+
+
+def logged_project(base, **kw):
+    """A project whose build adapter logs each call. Returns (project, a function giving the number of builds)."""
+    log = Path(base) / "builds.log"
+    kw["config"] = dict({"build": PY + f' "{{tools}}/logged_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}"',
+                         "diff": SEARCH_CONFIG["diff"]}, **kw.get("config", {}))
+    kw["files"] = dict(SEARCH_FILES, **{"tools/logged_build.py": LOGGED_BUILD_PY})
+    kw.setdefault("source", STUCK)
+    return Project(base, **kw), lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def checked(p, *args):
+    """Run `check`, expect it to pass, and return its parsed JSON line."""
+    r = p.run("check", TID, *args)
+    expect(r.returncode == 0, "check should run", r)
+    return json.loads(r.stdout.splitlines()[0])
+
+
+def test_check_unchanged_builds_nothing_and_replays_the_result(base):
+    for name, source, result, differ in (("differs", STUCK, "differ", 2), ("matches", CLEAN, "bytes-match", 0)):
+        p, builds = logged_project(sub(base, name), source=source)
+        first = checked(p)
+        expect("unchanged" not in first, f"a check that built is not marked unchanged: {first}")
+        records, built = trail(p), builds()
+        again = checked(p)
+        expect(builds() == built == 1, f"{name}: the repeat makes no build adapter call: {builds()}")
+        expect(trail(p) == records, f"{name}: the repeat adds no trail record: {trail(p)}")
+        expect(again["unchanged"] is True and (again["result"], again["differ_bytes"]) == (result, differ),
+               f"{name}: the repeat prints the earlier result: {again}")
+        expect(again["report"] == first["report"] and Path(again["report"]).is_file(),
+               f"{name}: the repeat names the same report: {again}")
+        expect("make a change or stop" in again["note"], f"{name}: the writer is told what to do: {again}")
+
+
+def test_check_unchanged_carries_the_template_search_fields(base):
+    p, builds = logged_project(base)
+    first = checked(p, "--category", "register-allocation")
+    again = checked(p)
+    expect(again["unchanged"] is True and again["search_open"] is True
+           and again["search_reason"] == first["search_reason"], f"the gate is reported as usual: {again}")
+    ticket = p.root / "tickets" / UNIT / f"{TID}.md"
+    ticket.write_text(ticket.read_text().replace("tier: SMALL", "tier: TINY"))
+    again = checked(p)
+    expect(again["unchanged"] is True and again["search_open"] is False and "TINY" in again["search_reason"],
+           f"the gate is computed now, not copied: {again}")
+
+
+def test_check_unchanged_whatever_category_the_repeat_passes(base):
+    p, builds = logged_project(base)
+    checked(p, "--category", "signedness")
+    again = checked(p, "--category", "register-allocation")
+    expect(again["unchanged"] is True and builds() == 1, f"the category is not an input: {again}")
+    expect([e["category"] for e in trail(p)] == ["signedness"], f"the trail keeps the earlier category: {trail(p)}")
+
+
+def test_check_builds_after_the_source_a_nested_header_or_the_symbol_map_changes(base):
+    source = MARK + '#include "outer.h"\nint f(void) { int WRONG_now; return 1; }\n'
+    p, builds = logged_project(base, source=source, headers={"outer.h": '#include "inner.h"\n', "inner.h": "/* 1 */\n"})
+    checked(p)
+    for what, rel, text in (("the source", SOURCE, source + "/* 2 */\n"),
+                            ("a header included through another", "include/inner.h", "/* 2 */\n"),
+                            ("the symbol map", "symbols.json", '{"g": "0x00402000"}\n')):
+        built, records = builds(), trail(p)
+        p.write(rel, text)
+        out = checked(p)
+        expect(builds() == built + 1 and "unchanged" not in out, f"a change to {what} builds: {out}")
+        expect(len(trail(p)) == len(records) + 1 and trail(p)[-1]["fingerprint"] != records[-1]["fingerprint"],
+               f"a change to {what} is a new record with a new fingerprint: {trail(p)}")
+
+
+def test_check_builds_after_the_contract_an_adapter_or_a_tool_changes(base):
+    p, builds = logged_project(base)
+    checked(p)
+    contract = json.loads((p.root / "decomp.json").read_text())
+    for what, rel, text in (("a rule of the contract", "decomp.json", json.dumps(dict(contract, pragma_allow=["once"]))),
+                            ("an adapter script", "tools/logged_build.py", LOGGED_BUILD_PY + "# 2\n"),
+                            ("a tool's file", ".decomp/toolchain/compiler/cc.py", FAKE_TOOL + "# 2\n")):
+        built = builds()
+        p.write(rel, text)
+        out = checked(p)
+        expect(builds() == built + 1 and "unchanged" not in out, f"a change to {what} builds: {out}")
+
+
+def test_check_force_builds_when_nothing_changed(base):
+    p, builds = logged_project(base)
+    checked(p)
+    out = checked(p, "--force")
+    expect(builds() == 2 and "unchanged" not in out and len(trail(p)) == 2, f"--force builds and records: {out}")
+
+
+def test_check_builds_when_the_diff_report_is_not_that_check_s(base):
+    p, builds = logged_project(base)
+    report = Path(checked(p)["report"])
+    report.unlink()
+    out = checked(p)
+    expect(builds() == 2 and "unchanged" not in out and report.is_file(), f"a missing report builds: {out}")
+    report.write_bytes(b"")  # what a check that was killed during its build leaves behind
+    out = checked(p)
+    expect(builds() == 3 and "unchanged" not in out, f"a report that is not that check's builds: {out}")
+
+
+def test_check_builds_when_the_latest_record_has_no_fingerprint(base):
+    p, builds = logged_project(base)
+    checked(p)
+    old = {k: v for k, v in trail(p)[0].items() if k not in ("fingerprint", "report_sha256")}
+    p.write(".decomp/trail.jsonl", json.dumps(old) + "\n")
+    out = checked(p)
+    expect(builds() == 2 and "unchanged" not in out and len(trail(p)) == 2, f"an older tool's record builds: {out}")
+
+
+def test_check_builds_again_after_a_guardrail_or_build_failure(base):
+    p, builds = logged_project(base, source=MARK + "SYNTAX_ERROR\n")
+    checked(p)
+    out = checked(p)
+    expect(out["result"] == "build-fail" and "unchanged" not in out and builds() == 2 and len(trail(p)) == 2,
+           f"a build failure builds again: {out}")
+    p.write(SOURCE, MARK + "__asm { nop }\n")
+    checked(p)
+    out = checked(p)
+    expect(out["result"] == "guardrail" and "unchanged" not in out and len(trail(p)) == 4,
+           f"a guardrail refusal is judged again: {out}")
+
+
+def test_verify_rebuilds_whatever_the_check_trail_holds(base):
+    p, builds = logged_project(base, source=CLEAN)
+    p.branch(f"w/{TID}", {SOURCE: CLEAN + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0, "claim should pass", r)
+    checked(p)
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and builds() == 2, f"verify builds in its clean tree: {builds()}", r)
 
 
 def test_gate_opens_on_a_latest_category_that_small_variations_fix(base):
