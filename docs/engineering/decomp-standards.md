@@ -36,6 +36,12 @@ The guardrails, in short:
 
 Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, or a field reached by pointer arithmetic. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
 
+## Twins
+
+**Twins** are functions that are the same code apart from the addresses they call and read, such as accessors, thunks and instantiations of one template. The `twins` command lists them in groups, largest first, with how many of each group are matched, or the one group of a ticket you name. The group sizes show how much of a target repeats before any model is spent on it.
+
+A group is exact: same size, same bytes once the address operands are masked, and the same kinds of reference in the same places. The masking comes from the project's optional reference adapter. Without that adapter, only byte-identical functions of equal size are twins. The command changes no project file; its index stays on your machine.
+
 ## Template search
 
 A **template** is a unit's source with choice points, each listing alternative spellings of the text at that place. The layout documents its grammar: the macros (`PERM_GENERAL`, `PERM_VAR`, `PERM_ONCE`, `PERM_INT`, `PERM_LINESWAP`, `PERM_IGNORE`), a paired form of `PERM_VAR` that makes two places vary under one choice, a label and kind per choice point, a likelihood per alternative, and the limits the tool enforces. Searches on one machine share a pool of compile slots, sample a template too large for one block from the alternatives' likelihoods, and learn across rounds (mutation and crossover of the best earlier candidates, project history, advice to stop). A **gate**, computed from the ticket's size tier and its check trail, decides when a writer may start one.
