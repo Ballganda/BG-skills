@@ -1618,7 +1618,7 @@ def cmd_port(a):
         result, n, log = build_and_diff(environment, t, compiler, tree, str(report))
         if result == "bytes-match":  # the one file, as a writer commits it
             git("add", "--", t["source"], cwd=tree)
-            git("commit", "-q", "-m", f"decomp: {a.id} port of twin {donor['id']}", cwd=tree)
+            git("commit", "-q", "--allow-empty", "-m", f"decomp: {a.id} port of twin {donor['id']}", cwd=tree)
             git("branch", branch, "HEAD", cwd=tree)
     append(PORTS, dict(record, result=result, differ_bytes=n))
     if result == "bytes-match":

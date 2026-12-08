@@ -291,7 +291,9 @@ Commands with detail link to their section below the table.
   - An address may have a global name, or one private to the function's own unit (`<unit>:<name>`), which is spelled without the unit.
 - **Renaming.** Each donor name is replaced with its recipient name as a whole identifier, and the donor function's name with the recipient's.
   - A longer identifier that holds the name is left alone, as is any comment or literal.
-  - **A decorated name.** Where the donor's name does not stand in the text as the symbol map spells it, the object file decorates it. The spelling is then the longest identifier of the text that the donor's name holds, when the recipient's name is the same but for that identifier (`_get_c` and `_get_a` are `get_c` and `get_a`).
+  - **A decorated name.** Where the donor's name does not stand in the text as the symbol map spells it, the object file decorates it.
+    - The spelling is then the longest identifier of the text that the donor's name holds, when the recipient's name is the same but for that identifier.
+    - So `_get_c` and `_get_a` are read as `get_c` and `get_a`.
   - A name found in neither way is replaced nowhere.
 - **Without the reference adapter** the functions have no references in the index, so the body is copied unchanged apart from the function's own name. The command says once on stderr that the adapter is absent.
 - **Where it writes.** A temp worktree of the integration branch holds the unit's source file with the text under the ticket's marker.
