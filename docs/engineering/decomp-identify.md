@@ -39,6 +39,14 @@ You may not need the exact compiler release. With two or more versions of the ca
 
 A class is a measurement over the sources compared, not a promise about code that was never compiled, and it says so. With only one version installed there is nothing to compare: a neighbour version's result stays partial evidence, and the probe is listed with the versions it would need.
 
+## Counted, not sampled
+
+A flag can hold for most of a program and not for parts of it, and a handful of sampled functions reads that wrongly. So each flag signal that one function can show (exception handling, stack checks, frame pointers, and the rest) is counted over every function the skill can bound. You get the count for the whole image, and the counts of any address range whose share departs from it. Such a range joins the second compiler listing, so code built another way turns up at the start and not by chance.
+
+A low share alone proves little, since a compiler emits many of these only in the functions that need them. Each count is read with that caution.
+
+The flag sets the evidence cannot rule out go into an **Alternates** section for your contract, each with where it applies and the evidence for and against. The section is there even when empty, saying what ruled the others out.
+
 ## What the project reads from it
 
 `IDENTIFY.md` also carries what the rest of the decomp project depends on:
@@ -47,6 +55,7 @@ A class is a measurement over the sources compared, not a promise about code tha
 | --- | --- |
 | Toolchain requirements | Each tool's exact version, its version string, its official source, and whether this machine has it |
 | Toolset to install | Each tool with its exact installer component id. `decomp-setup`'s provisioning step works from this list |
+| Alternates | Flag sets that stay plausible, for the contract |
 | Exclusion signals | Statically linked runtime and third-party library code, with addresses. These are the first candidates to drop out of scope |
 | Unknowns | What is still open, each with what would settle it |
 
@@ -71,6 +80,7 @@ The candidate says so, with `medium` or `low` confidence and the probe that woul
 - Every claim in `IDENTIFY.md` is marked observed, probe, or inferred: it quotes a command and its output, or names the facts it rests on and a confidence.
 - Every library found in the binary has a count of functions matched per candidate, or a listed probe saying which source to fetch and from where.
 - With two or more toolset versions installed, it says which of them emit identical code and over how many functions; otherwise it lists the versions the comparison would need.
+- Flag signals are given as counts over all bounded functions, with the address ranges that depart, and the Alternates section is there, empty or not.
 - Signals that were looked for and not found are listed as absent, not left out.
 - Every candidate comes with a probe you could run.
 - Each required tool has a status on your machine: installed with its version string, wrong version, or missing.
