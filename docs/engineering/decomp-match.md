@@ -21,6 +21,12 @@ Reach for it when you have one ticket and want one function matched. In practice
 
 A decomp project built by [decomp-setup](./decomp-setup.md) and filled by [decomp-start](./decomp-start.md): the contract (`DECOMP.md`), the project tool (`tools/decomp.py`), tickets, and a provisioned toolchain on this machine. The skill writes into exactly one file, the ticket's unit source under `src/`, and commits it to the ticket's `w/<ticket id>` branch.
 
+## The closest solved functions
+
+Before it writes anything, the writer asks the tool for the solved functions nearest to its own. Where the project has a reference adapter, the tool compares the two functions with their address operands masked, so a function that differs only in what it calls and reads counts as the same code. Without the adapter it compares the raw bytes.
+
+A **twin** is listed first and marked `twin`: the same size and code apart from those addresses (without the adapter, the same bytes). The writer starts from a twin's source and checks each name against its own disassembly. The other functions are guidance only, and the same ranking decides which spellings a template round tries first.
+
 ## The loop: first difference, one change
 
 Each pass runs `python tools/decomp.py check <id> --category <c>`, naming its reading of the first difference, and reads one result:
