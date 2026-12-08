@@ -1316,6 +1316,32 @@ def cmd_gen_tickets(a):
     print(f"tickets: {made} new, {kept} kept")
 
 
+def next_twins(tickets):
+    """What the twin groups say about the order of `next`: ({ticket id: its open twins}, {ticket id: donor id}).
+
+    An open twin is another member of the ticket's group that is not matched. The second holds the ready tickets
+    a port may settle. Both are empty where the project lacks the inventory or any expected bytes the index is
+    built from.
+    """
+    if not (ROOT / "inventory.json").is_file():
+        return {}, {}
+    lacking = next((f["id"] for f in read_inventory()["functions"]
+                    if f["scope"] == "in" and not (ROOT / expected_path(f)).is_file()), None)
+    if lacking:
+        print(f"next: no twin order, since {lacking} has no expected bytes", file=sys.stderr)
+        return {}, {}
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    status = {t["id"]: t["status"] for t in tickets}
+    groups = twin_groups(index)
+    open_twins = {}
+    for g in groups:
+        unmatched = {tid for tid in g if tid in status and status[tid] not in MATCHED}
+        open_twins.update((tid, len(unmatched - {tid})) for tid in g)
+    return open_twins, awaiting_port(groups, port_tries())
+
+
 def cmd_next(a):
     if bool(a.first) != bool(a.reason):
         die("next: --first and --reason go together")
@@ -1323,7 +1349,12 @@ def cmd_next(a):
     busy = {t["unit"] for t in ts if t["status"] in BUSY}
     ready = [t for t in ts if t["status"] in READY and t["unit"] not in busy]
     order = {name: i for i, name in enumerate([n for n, _ in TIERS] + ["LARGE"])}
-    ready.sort(key=lambda t: (order[t["tier"]], int(t["size"]), address_order(t["address"])))
+    open_twins, held = next_twins(ts)
+    ready.sort(key=lambda t: (order[t["tier"]], -open_twins.get(t["id"], 0), int(t["size"]),
+                              address_order(t["address"])))
+    if a.first in held and any(t["id"] == a.first for t in ready):
+        die(f"next --first: {a.first} awaits a port from its twin {held[a.first]}: run port {a.first} first")
+    ready = [t for t in ready if t["id"] not in held]
     if a.first:
         head = next((t for t in ready if t["id"] == a.first), None)
         if not head:
@@ -1607,6 +1638,21 @@ def untried_donor(tid, donors, tried):
     return next(((o, text) for o, text in donors if (tid, sha(text.encode())) not in tried), None)
 
 
+def awaiting_port(groups, tried):
+    """{ticket id: donor id} for each ready ticket that has a donor no port has tried, in the groups' order.
+    The donors' sources are read from this checkout."""
+    out = {}
+    for g in groups:
+        donors = None
+        for tid in g:
+            if ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in READY:
+                donors = port_donors(g, checkout_text) if donors is None else donors
+                donor = untried_donor(tid, donors, tried)
+                if donor:
+                    out[tid] = donor[0]["id"]
+    return out
+
+
 def checkout_text(path):
     """A file of this checkout as text with its line endings kept, or None."""
     try:
@@ -1724,14 +1770,8 @@ def cmd_port(a):
         print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
     groups, tried = twin_groups(index), port_tries()
     if not a.id:
-        for g in groups:
-            donors = None
-            for tid in g:
-                if ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in READY:
-                    donors = port_donors(g, checkout_text) if donors is None else donors
-                    donor = untried_donor(tid, donors, tried)
-                    if donor:
-                        print(f"{tid} {donor[0]['id']}")
+        for tid, donor in awaiting_port(groups, tried).items():
+            print(f"{tid} {donor}")
         return
     t, _ = read_ticket(a.id)
     if t["status"] not in PORTABLE:
