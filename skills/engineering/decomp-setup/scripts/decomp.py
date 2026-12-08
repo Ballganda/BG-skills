@@ -66,6 +66,16 @@ NAKED = re.compile(r"(?<![A-Za-z0-9])_*naked_*(?![A-Za-z0-9])")
 PLACEMENT = re.compile(r"(?<![A-Za-z0-9])_*(section|allocate|code_seg|init_seg)_*(?![A-Za-z0-9])")
 CHAR_LITERAL = re.compile(r"'(?:\\[^\n]|[^'\\\n]){1,4}'")
 RAW_STRING = re.compile(r'R"([^()\\\s]{0,16})\(')
+FAKEMATCH = re.compile(r"\bfakematch:")
+# The language's own byte types; scan adds each name a typedef or `using` in the project gives one of them.
+BYTE_TYPES = (r"(?:(?:un)?signed\s+)?char", r"(?:std\s*::\s*)?u?int8_t", r"std\s*::\s*byte")
+QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
+POINTER_TYPE = re.compile(
+    r"\s*[A-Za-z_][\w\s]*(?:::\s*[A-Za-z_][\w\s]*)*(?:<[^()]*>\s*)?(?:\*\s*" + QUALIFIERS + r")+"
+    r"|[\w\s*]+\(\s*\*[\s*]*\)\s*\([^()]*\)\s*")  # a pointer to a type, or to a function
+POINTER_CAST_CPP = re.compile(r"\b(?:reinterpret|static)_cast\s*<[^<>()]*\*\s*" + QUALIFIERS + r">\s*$")
+_ATOM = r"(?:(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|sizeof\s*\([^()]*\))"
+CONSTANT_TERM = re.compile(r"[\s(+-]*" + _ATOM + r"(?:[\s)]*(?:\*|<<)[\s(]*" + _ATOM + r")*[\s)]*")
 INCLUDE = re.compile(r"[ \t\f\v]*#[ \t]*(include_next|include|import)\b[ \t]*(.*)")
 INCLUDE_NAME = re.compile(r'"([^"\n]+)"|<([^>\n]+)>')
 KEY = re.compile(r"[0-9A-Za-z_.]+")  # a function's key: the part of its ticket id after the unit
@@ -947,19 +957,139 @@ def as_directive(inner):
     return "#pragma " + (re.sub(r"\\(.)", r"\1", lit.group(1)) if lit else inner)
 
 
-def scan(text):
-    """Guardrail scan of one source file. Returns a list of violations.
+def byte_types(codes):
+    """A pattern for every byte type name in these lexed texts: the language's own, and the project's names for them."""
+    names = list(BYTE_TYPES)
+    while True:
+        either = "(?:" + "|".join(names) + r")"
+        alias = re.compile(r"\btypedef\s+" + QUALIFIERS + either + r"\s+([A-Za-z_]\w*)\s*;"
+                           r"|\busing\s+([A-Za-z_]\w*)\s*=\s*" + QUALIFIERS + either + r"\s*;")
+        found = [m.group(1) or m.group(2) for code in codes for m in alias.finditer(code)]
+        new = [n for n in dict.fromkeys(found) if n + r"(?!\w)" not in names]
+        if not new:
+            return either
+        names += [n + r"(?!\w)" for n in new]
+
+
+def pointer_arithmetic(code, byte_type):
+    """Where, in lexed code, a field is reached by pointer arithmetic: the offset of each second cast.
+
+    The shape: a pointer cast to a byte pointer, a constant added or taken away, the sum cast to a pointer
+    again, and that pointer dereferenced (`*`, `->` or `[`).
+    """
+    pointed = r"\s*" + QUALIFIERS + byte_type + r"\s*" + QUALIFIERS + r"\*\s*" + QUALIFIERS
+    cast = re.compile(r"\(" + pointed + r"\)|\b(?:reinterpret|static)_cast\s*<" + pointed + r">")
+    casts = [m.start() for m in cast.finditer(code)]
+    if not casts:
+        return []
+    pair, enclosing, stack = {}, [None] * len(code), []
+    for i, c in enumerate(code):
+        enclosing[i] = stack[-1] if stack else None
+        if c in "([{":
+            stack.append(i)
+        elif c in ")]}" and stack:
+            o = stack.pop()
+            pair[o], pair[i] = i, o
+
+    def before(i):
+        """The index of the last character before i that is not space, or -1."""
+        i -= 1
+        while i >= 0 and code[i].isspace():
+            i -= 1
+        return i
+
+    def after(i):
+        """The index of the first character past i that is not space, or len(code)."""
+        i += 1
+        while i < len(code) and code[i].isspace():
+            i += 1
+        return i
+
+    def wrapped(left, right):
+        """The parentheses that hold exactly code[left..right], or None."""
+        o, c = before(left), after(right)
+        return (o, c) if o >= 0 and code[o] == "(" and pair.get(o) == c else None
+
+    def terms(a, end):
+        """The (start, end) of each term of the sum between a and end."""
+        out, depth, i = [], 0, a
+        while i < end:
+            if code[i:i + 2] in ("++", "--", "->"):
+                i += 2
+                continue
+            if code[i] in "([{":
+                depth += 1
+            elif code[i] in ")]}":
+                depth -= 1
+            elif depth == 0 and code[i] in "+-":
+                k = before(i)
+                if k >= a and code[k] not in "*/%<>=&|^!~?:,(+-":  # else it is a sign
+                    out.append((a, i))
+                    a = i + 1
+            i += 1
+        return out + [(a, end)]
+
+    found = []
+    for s in casts:
+        group, parts = enclosing[s], []
+        while group is not None and code[group] == "(" and group in pair:
+            parts = terms(group + 1, pair[group])
+            if len(parts) > 1:
+                break
+            # Parentheses around the byte pointer alone, as in ((char *)p) + 4: the sum is outside them.
+            if code[group + 1:s].strip("( \t\n") or before(group) < 0 or code[before(group)] not in "(+-":
+                break
+            group = enclosing[group]
+        if len(parts) < 2:
+            continue
+        starts_with_cast = any(a <= s < b and not code[a:s].strip("( \t\n") for a, b in parts)
+        if not starts_with_cast or not any(CONSTANT_TERM.fullmatch(code, a, b) for a, b in parts if not a <= s < b):
+            continue
+        left, right = group, pair[group]
+        while wrapped(left, right):
+            left, right = wrapped(left, right)
+        k = before(left)
+        if k >= 0 and code[k] == ")" and k in pair and POINTER_TYPE.fullmatch(code, pair[k] + 1, k):
+            left = pair[k]
+        else:
+            cpp = POINTER_CAST_CPP.search(code, max(0, left - 200), left)
+            if not cpp:
+                continue
+            left = cpp.start()
+        second = left
+        k = before(left)
+        while k >= 0 and code[k] == "(":
+            k = before(k)
+        deref = k >= 0 and code[k] == "*"
+        while not deref and wrapped(left, right):
+            left, right = wrapped(left, right)
+            name = re.search(r"([A-Za-z_]\w*)\s*$", code[max(0, left - 80):left])
+            if name and name.group(1) != "return":  # a call's parentheses: what follows is its result's
+                break
+            deref = code.startswith(("->", "["), after(right))
+        if deref:
+            found.append(second)
+    return found
+
+
+def scan(text, headers=()):
+    """Guardrail scan of one source file. Returns (refusals, debt).
+
+    A refusal is a line of text and fails the attempt. Debt is accepted and only listed, as
+    {"kind", "line", "text"}. headers are the texts of the project files the source includes, read for the
+    names they give the byte types.
 
     Comments and literals are set aside first, so neither can hide code nor be mistaken for it.
     Forms that hide a directive or a keyword from a line scan are refused, never interpreted.
     """
-    bad = []
+    bad, debt = [], []
     pragmas = [re.compile(a) for a in CFG.get("pragma_allow", [])]
     attributes = [re.compile(a) for a in CFG.get("attribute_allow", [])]
     banned = BANNED + [(b, "contract ban") for b in CFG.get("banned", [])]
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     code_text, bare_text = lexed(text)
-    rows = zip(text.split("\n"), code_text.split("\n"), bare_text.split("\n"))
+    lines = text.split("\n")
+    rows = zip(lines, code_text.split("\n"), bare_text.split("\n"))
     for n, (line, code, bare) in enumerate(rows, 1):
         def refuse(why):
             bad.append(f"line {n}: {why}: {line.strip()}")
@@ -999,7 +1129,16 @@ def scan(text):
                 refuse(why)
         if DIRECTIVE_PRAGMA.match(code) and not any(a.search(bare) for a in pragmas):
             refuse("pragma not in allowlist")
-    return bad
+        comment = "".join(c if c != b else " " for c, b in zip(line, bare))  # what bare blanked
+        if FAKEMATCH.search(comment):
+            if CFG.get("fakematch") == "forbidden":
+                refuse("fakematch comment while the fakematch rule is forbidden")
+            else:
+                debt.append({"kind": "steering", "line": n, "text": line.strip()})
+    names = byte_types([code_text] + [lexed(h)[0] for h in headers])
+    reached = {code_text.count("\n", 0, at) + 1 for at in pointer_arithmetic(code_text, names)}
+    debt += [{"kind": "pointer-arithmetic", "line": n, "text": lines[n - 1].strip()} for n in reached]
+    return bad, sorted(debt, key=lambda d: (d["line"], d["kind"]))
 
 
 def fill(template, t, compiler, obj, report, tree, source=None):
@@ -1068,20 +1207,26 @@ def marker_count(text, tid):
     return len(re.findall(r"(?://|/\*)[ \t]*@decomp " + re.escape(tid) + r"(?![\w.-])", text))
 
 
-def build_and_diff(environment, t, compiler, tree, report):
-    """Build t's unit in tree with compiler (from compiler_for) and compare. Returns (result, differ_bytes, log)."""
+def build_and_diff(environment, t, compiler, tree, report, debt=None):
+    """Build t's unit in tree with compiler (from compiler_for) and compare. Returns (result, differ_bytes, log).
+
+    A list given as debt is filled with the debt of the unit's source (see scan), whatever the result.
+    """
     src = Path(tree) / t["source"]
     if not src.exists():
         return "build-fail", None, f"missing {t['source']}"
     text = src.read_text(encoding="utf-8", errors="replace")
+    headers, outside = included(tree, t["source"])
+    texts = {rel: (Path(tree) / rel).read_text(encoding="utf-8", errors="replace") for rel in headers}
+    bad, owed = scan(text, texts.values())
+    if debt is not None:
+        debt += owed
     marks = marker_count(text, t["id"])
     if marks != 1:
         return "guardrail", None, f"expected one '@decomp {t['id']}' marker comment, found {marks}"
-    bad = scan(text)
-    headers, outside = included(tree, t["source"])
     bad += outside
     for rel in headers:  # project headers obey the same guardrails, however deep the include chain
-        bad += [f"{rel}: {v}" for v in scan((Path(tree) / rel).read_text(encoding="utf-8", errors="replace"))]
+        bad += [f"{rel}: {v}" for v in scan(texts[rel])[0]]
     if bad:
         return "guardrail", None, "\n".join(bad)
     with temp_folder("obj") as objdir:
@@ -1738,11 +1883,11 @@ def unchanged_check(tid, fingerprint, report):
     return last if stands else None
 
 
-def print_check(t, result, differ_bytes, report, **more):
+def print_check(t, result, differ_bytes, report, debt, **more):
     """The one JSON line of `check`, with the gate as the trail has it now."""
     is_open, reason = gate(t)
     print(json.dumps({"result": result, "differ_bytes": differ_bytes, "report": str(report),
-                      "search_open": is_open, "search_reason": reason, **more}))
+                      "search_open": is_open, "search_reason": reason, "debt": debt, **more}))
 
 
 def cmd_check(a):
@@ -1757,17 +1902,18 @@ def cmd_check(a):
         note = "nothing that decides the result changed since the last check, so nothing was built or recorded: "                "make a change or stop"
         if a.category and a.category != last["category"]:  # a category belongs to the attempt that read it
             note += f". The category was not updated: that check's stays {last['category'] or 'unset'}"
-        print_check(t, last["result"], last["differ_bytes"], report, unchanged=True, note=note)
+        print_check(t, last["result"], last["differ_bytes"], report, last.get("debt", []), unchanged=True, note=note)
         if last.get("message"):
             print(last["message"])
         return
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(b"")
-    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report))
+    debt = []
+    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report), debt)
     category = "" if result == "bytes-match" else a.category or ("build-fail" if result == "build-fail" else "")
     append_trail(t["id"], "check", result, n, category, fingerprint=fingerprint,
-                 report_sha256=file_sha(report) if report.is_file() else None, message=log)
-    print_check(t, result, n, report)
+                 report_sha256=file_sha(report) if report.is_file() else None, message=log, debt=debt)
+    print_check(t, result, n, report, debt)
     if log:
         print(log)
 
@@ -1791,6 +1937,7 @@ def cmd_verify(a):
     rec = {"id": aid, "ticket": a.id, "unix": stamp, "model": a.model, "tier": t["tier"],
            "category": a.category or "", "differ_bytes": None, "evidence": evidence.relative_to(ROOT).as_posix()}
     outside = [p for p in changed if p != t["source"]]
+    debt = []
     if outside:
         result, n, log = "guardrail", None, f"branch touches guarded paths: {outside}"
         swept = [q for q in outside if q.startswith(("tickets/", "ledger/"))]
@@ -1803,8 +1950,9 @@ def cmd_verify(a):
             dest = Path(tree) / t["source"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src)
-            result, n, log = build_and_diff(environment, t, compiler, tree, str(evidence))
-    rec.update(result=result, differ_bytes=n, source_sha256=sha(src))
+            result, n, log = build_and_diff(environment, t, compiler, tree, str(evidence), debt)
+    rec.update(result=result, differ_bytes=n, source_sha256=sha(src),
+               debt=dict(collections.Counter(d["kind"] for d in debt)))
     if result == "bytes-match":
         rec["category"] = ""
     elif not rec["category"]:
@@ -3266,7 +3414,7 @@ class Worker:
         marks = marker_count(text, self.t["id"])
         if marks != 1:
             return Score("guardrail", None, f"expected one '@decomp {self.t['id']}' marker comment, found {marks}")
-        bad = scan(text)
+        bad = scan(text)[0]
         if bad:
             return Score("guardrail", None, "\n".join(bad))
         return None

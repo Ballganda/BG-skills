@@ -21,9 +21,13 @@ Reach for it when you have one ticket and want one function matched. In practice
 
 A decomp project built by [decomp-setup](./decomp-setup.md) and filled by [decomp-start](./decomp-start.md): the contract (`DECOMP.md`), the project tool (`tools/decomp.py`), tickets, and a provisioned toolchain on this machine. The skill writes into exactly one file, the ticket's unit source under `src/`, and commits it to the ticket's `w/<ticket id>` branch.
 
-## The closest solved functions
+## The dossier: what the tool knows before the writer writes
 
-Before it writes anything, the writer asks the tool for the solved functions nearest to its own. Where the project has a reference adapter, the tool compares the two functions with their address operands masked, so a function that differs only in what it calls and reads counts as the same code. Without the adapter it compares the raw bytes.
+Before it writes anything, the writer reads the ticket's **dossier**, one record from `dossier <id>`. It lists every call, jump and data reference of the function with its name from the symbol map, or `null` where the map has none, and the text of the strings it reads. It also holds the closest solved functions, the last check, whether template search is open, and the latest note. The writer starts there and still reads the disassembly, so the record replaces the hand listing of references, not the reading.
+
+A reference the symbol map cannot name is a gap, because the diff cannot prove the call reaches its target. `dossier <id> --gaps` prints only those, which is the list a repair starts from. Types, fields, and calling conventions stay with the writer and [decomp-reference](./decomp-reference.md): the tool cannot derive them. Without a reference adapter the references and strings read `"unavailable"`, and the writer lists them from the disassembly as it did before.
+
+Where the project has a reference adapter, the tool compares functions with their address operands masked, so a function that differs only in what it calls and reads counts as the same code. Without the adapter it compares the raw bytes.
 
 A **twin** is listed first and marked `twin`: the same size and code apart from those addresses (without the adapter, the same bytes). The writer starts from a twin's source and checks each name against its own disassembly. The other functions are guidance only, and the same ranking decides which spellings a template round tries first.
 
@@ -40,6 +44,8 @@ Each pass runs `python tools/decomp.py check <id> --category <c>`, naming its re
 | `bytes-match` | Every byte matches locally | Commits and reports |
 
 A `check` run again with nothing changed that decides the result (source, included headers, symbol map, compiler, contract, adapters, machine) builds nothing. It prints the earlier result marked `unchanged: true`, a `guardrail` or `build-fail` with its stored message, and tells the writer to make a change or stop. A different `--category` on the repeat is not recorded, and the output says so: a category stays with the attempt that produced the difference. The repeat is no attempt: it adds nothing to the check trail, so it cannot open template search, spend the ticket's attempt budget, or count toward escalation. `--force` builds anyway.
+
+Each result also lists the unit's **debt**: shortcuts the project accepts but counts, such as a `fakematch:` steering line or a field reached by pointer arithmetic. Debt never blocks a match. The writer removes it where the evidence allows, while it still holds the function, and reports a field the shared headers lack as a reference gap.
 
 The leading idea is **one change per iteration against the first difference**. Later differences are often echoes of the first, so chasing them wastes attempts. A change that does not lower `differ_bytes` is reverted unless it moves the first difference later. [MISMATCH.md](../../skills/engineering/decomp-match/MISMATCH.md) maps what the first difference looks like to its category and the source levers that move it.
 

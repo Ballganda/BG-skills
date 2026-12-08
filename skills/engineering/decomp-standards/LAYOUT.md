@@ -145,7 +145,9 @@ Out-of-scope functions (`library`, `compiler`, `asm-origin`, `excluded`) get no 
 
 All lines are JSON, one per line, with Unix times.
 
-- `attempts.jsonl`: `id`, `ticket`, `unix`, `model`, `tier`, `result` (`build-fail`, `differ`, `bytes-match`, `guardrail`, `audit-fail`), `category`, `differ_bytes`, `evidence`, `source_sha256`.
+- `attempts.jsonl`: `id`, `ticket`, `unix`, `model`, `tier`, `result` (`build-fail`, `differ`, `bytes-match`, `guardrail`, `audit-fail`), `category`, `differ_bytes`, `evidence`, `source_sha256`, `debt`.
+  - `debt` is the count of [debt](GUARDRAILS.md#debt) lines per kind in the source `verify` judged, such as `{"steering": 1, "pointer-arithmetic": 2}`, and `{}` when there is none.
+  - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
 - `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`).
   - A `link` event also holds `result`: `pass`, `mismatch`, or `fail` when a source unit did not build or the adapter failed.
@@ -387,6 +389,8 @@ Commands with detail link to their section below the table.
   - `report`: the path of the diff report, `.decomp/check/<ticket id>/diff.txt`
   - `search_open`: whether [the gate](#the-gate) is open for this ticket
   - `search_reason`
+  - `debt`: the [debt](GUARDRAILS.md#debt) in the unit's source, a list of `{"kind", "line", "text"}` by line number, empty when there is none
+- `debt` covers the whole unit file and no header. It changes neither `result` nor the exit status.
 - The report path is one per ticket: each `check` of the ticket that builds replaces the report.
 - The file exists after every `check`, and is empty when the diff did not run (a guardrail refusal, a build failure).
 
@@ -405,7 +409,7 @@ A `check` whose inputs are those of the earlier one builds nothing.
   - the fingerprint equals that of the ticket's latest `check` record on this machine
   - the diff report on disk is the one that check left
 - It then runs no adapter for the build or the diff, and adds nothing to the check trail.
-- It prints the earlier `result`, `differ_bytes` and `report`, with the same exit status.
+- It prints the earlier `result`, `differ_bytes`, `report` and `debt`, with the same exit status.
 - Every result is replayed this way, `guardrail` and `build-fail` included.
 - A replayed `guardrail` or `build-fail` prints that check's stored message again, after the JSON line.
 - `search_open` and `search_reason` are computed as usual.

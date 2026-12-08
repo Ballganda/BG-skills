@@ -450,6 +450,83 @@ def test_scan_passes_toolchain_and_commented_includes(base):
     expect_match(Project(base, source=src))
 
 
+# ---------- debt: accepted, counted and listed ----------
+
+FAKEMATCH_LINE = "int dummy; /* fakematch: keep a register */"
+
+
+def owed(kind, line, text):
+    return {"kind": kind, "line": line, "text": text}
+
+
+def test_debt_lists_a_steering_line_where_the_rule_allows_it(base):
+    for d, line in each(base, [FAKEMATCH_LINE, "int dummy; // fakematch: keep a register"]):
+        _, out = expect_match(Project(d, source=CLEAN + line + "\n", config={"fakematch": "allowed"}))
+        expect(out["debt"] == [owed("steering", 3, line)], f"the steering line is debt: {out}")
+
+
+def test_debt_steering_is_refused_when_fakematch_is_forbidden(base):
+    p = Project(base, source=CLEAN + FAKEMATCH_LINE + "\n")
+    expect_guardrail(p, "fakematch", FAKEMATCH_LINE)
+    expect(checked(p)["debt"] == [], "a refusal is not debt")
+
+
+def test_debt_is_empty_for_a_source_without_any(base):
+    lines = ['const char *s = "fakematch: no";',
+             "char *at = (char *)p + 4;",                      # no second cast, no dereference
+             "int b = *((char *)p + 4);",                      # one cast
+             "int n = (int)((char *)p + 4);",                  # an address, not a field
+             "int *q = (int *)((char *)p + 4);",               # never dereferenced
+             "int e = *(int *)((char *)p + i * 4);",           # an index, not a constant
+             "int w = *(int *)((short *)p + 4);",              # not a byte pointer
+             "int m = x * (int)((char *)p + 4);",              # a product, not a dereference
+             "int c = *(int *)(find((char *)p) + 4);"]         # the byte pointer is an argument
+    _, out = expect_match(Project(base, source=CLEAN + "\n".join(lines) + "\n"))
+    expect(out["debt"] == [], f"none of these is debt: {out}")
+
+
+def test_debt_lists_a_field_reached_by_pointer_arithmetic(base):
+    lines = ["int a = *(int *)((char *)p + 0x10);",
+             "int b = *((int *)((unsigned char *)&obj - 4u));",
+             "int c = ((struct S *)((signed char *)p->next[i] + 8))->x;",
+             "int d = ((int *)(((const char *)(p)) + 2 * sizeof(int)))[0];",
+             "*(volatile short *)(4 + (uint8_t *)p) = 0;",
+             "int f = *reinterpret_cast<int *>(reinterpret_cast<char *>(p) + 12);",
+             "int g = *(int *)((u8 *)p + i * 4 + 8);",
+             "int h = *(int *)((Byte *)p + 8);"]
+    headers = {"types.h": "typedef unsigned char u8;\ntypedef u8 Byte;\n"}
+    source = CLEAN + '#include "types.h"\n' + "\n".join(lines) + "\n"
+    _, out = expect_match(Project(base, source=source, headers=headers))
+    expect(out["debt"] == [owed("pointer-arithmetic", n, line) for n, line in enumerate(lines, 4)],
+           f"each line is debt: {out}")
+
+
+def test_debt_ignores_pointer_arithmetic_in_a_comment_or_a_string(base):
+    text = "*(int *)((char *)p + 4)"
+    source = CLEAN + f'/* {text} */\n// {text}\nconst char *s = "{text}";\n'
+    _, out = expect_match(Project(base, source=source))
+    expect(out["debt"] == [], f"text that is not code is not debt: {out}")
+
+
+def test_debt_is_replayed_by_an_unchanged_check(base):
+    p, builds = logged_project(base, source=STUCK + FAKEMATCH_LINE + "\n", config={"fakematch": "allowed"})
+    first = checked(p)
+    again = checked(p)
+    expect(again["unchanged"] is True and builds() == 1, f"nothing was built: {again}")
+    expect(again["debt"] == first["debt"] == [owed("steering", 3, FAKEMATCH_LINE)], f"the same debt: {again}")
+
+
+def test_debt_is_counted_in_the_attempt_record_and_changes_no_result(base):
+    field = "int a = *(int *)((char *)p + 4);\n"
+    source = CLEAN + field + field + FAKEMATCH_LINE + "\n"
+    for name, text, want in (("owing", source, {"pointer-arithmetic": 2, "steering": 1}), ("clean", CLEAN + "\n", {})):
+        p = Project(sub(base, name), status="claimed", config={"fakematch": "allowed"})
+        p.branch(f"w/{TID}", {SOURCE: text})
+        r = p.run("verify", TID, "--model", "m")
+        expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, f"{name}: debt blocks no match", r)
+        expect(p.lines("attempts.jsonl")[-1]["debt"] == want, f"{name}: the count per kind: {p.lines('attempts.jsonl')}")
+
+
 def test_revalidate_header_reaches_tickets_through_a_chain(base):
     p = Project(base, status="matched", source=MARK + '#include "outer.h"\nint f(void) { return K; }\n',
                 config={"build": BUILD.replace("open(sys.argv[1]).read()", "open('include/keep.h').read()")},
@@ -3681,7 +3758,7 @@ def test_a_repeat_round_changes_no_record_of_the_adapter_notices(base):
 
 GATE_OPENS = ("register-allocation", "statement-order", "expression-shape")
 GATE_CLOSES = ("reference-gap", "data-layout", "calling-convention", "optimization", "unit-order", "build-fail")
-ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256"}
+ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256", "debt"}
 
 
 def trail(p):
