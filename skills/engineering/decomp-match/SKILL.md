@@ -14,17 +14,22 @@ Read, in this order:
 1. The ticket. Its notes are earlier attempts on this function: never repeat an approach a note records without new evidence.
 2. `DECOMP.md`'s Toolchain and Matching sections, including the fakematch rule.
 3. `PATTERNS.md`: proven idioms for this compiler.
-4. The original's disassembly: `python tools/decomp.py disasm <id>`.
-5. The unit's source file, and the shared headers it includes.
-6. `python tools/decomp.py similar <id>`: the closest solved functions. A line ending `twin` is the same code as yours apart from the addresses it calls and reads (without a reference adapter, the same bytes), so start from its source and check each name against your disassembly. Read the others' source as guidance, not as a substitute for reading this one.
+4. The ticket's dossier: `python tools/decomp.py dossier <id>`, one JSON line. Read it before the disassembly:
+   - `references`: every call, jump, and data reference of the function, in instruction order, each with its `name` from the symbol map or `null`.
+   - `strings`: the text each data reference reads, so you can read the function's purpose from evidence.
+   - `twins` and `similar`: the closest solved functions. A `twin` is the same code as yours apart from the addresses it calls and reads (without a reference adapter, the same bytes), so start from its source and check each name against your disassembly. The others are guidance, not a substitute for reading this one.
+   - `last_check` and `notes`: where earlier attempts stand. A writer picking up a ticket others tried continues from them instead of restarting.
+   - If `references` reads `"unavailable"`, the project has no reference adapter. List the references from the disassembly by hand, as before, and check each against `symbols.json` yourself.
+5. The original's disassembly: `python tools/decomp.py disasm <id>`. The dossier does not replace it: read every instruction.
+6. The unit's source file, and the shared headers it includes.
 
 ## 2. Separate known from unknown
 
-List every type, field, callee, global, and calling convention the function touches. Next to each, write where it comes from: a shared header, or an address and instruction in the disassembly.
+Start from the dossier's `references`. A reference with a `name` is a callee or global whose address the symbol map holds. A reference with `"name": null` has no name in `symbols.json`, so the diff cannot prove your call reaches its target: that is a `gap`. `python tools/decomp.py dossier <id> --gaps` lists every such reference with its address and offset. Stop and report them before you write a line.
 
-A callee or global also needs its address in `symbols.json`: without it the diff cannot prove your call reaches the right target.
+Then add what the tool cannot derive: every type, field, and calling convention the function touches. Next to each, write where it comes from: a shared header, or an address and instruction in the disassembly. Where `references` is `"unavailable"`, list the callees and globals from the disassembly, and check each against `symbols.json` with the same rule for any that is missing.
 
-If any is missing from the headers or the symbol map, or contradicts them, **stop**: report a `gap` naming the declaration and the evidence. A local stand-in would hide the gap from every other function that needs the same declaration.
+If a type, field, or calling convention is missing from the headers, or contradicts them, **stop**: report a `gap` naming the declaration and the evidence. A local stand-in would hide the gap from every other function that needs the same declaration.
 
 ## 3. Write
 
