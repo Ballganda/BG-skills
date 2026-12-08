@@ -8,7 +8,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 | `decomp.json` | The contract's machine-readable part. See [decomp.json](#decompjson) | `/decomp-setup` only |
 | `toolchain.json` | The accepted target editions, host prerequisites and required tools. See [toolchain.json](#toolchainjson) | `/decomp-setup` only |
 | `.decomp/` | This machine only, never committed. See [The .decomp folder](#the-decomp-folder) | `/decomp-setup`, `decomp.py` |
-| `IDENTIFY.md` | The compiler investigation: facts, inferences, ranked candidates, toolchain requirements | `decomp-identify` |
+| `IDENTIFY.md` | The compiler investigation: facts, inferences, ranked candidates, alternates, toolchain requirements | `decomp-identify` |
 | `docs/adr/` | Hard-to-reverse decisions (scope, relocation policy, fakematch rule, an accepted edition) | `domain-modeling` |
 | `tools/` | `decomp.py` plus the project's adapters, the tool wrapper, and any unpack scripts | `/decomp-setup` only |
 | `inventory.json` | Every function and unit found in the target | `tools/inventory` |
