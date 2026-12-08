@@ -1800,8 +1800,6 @@ def cmd_similar(a):
         print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}{' twin' if twin else ''}")
 
 
-# ---------- dossier ----------
-
 def symbol_names(unit):
     """The symbol map as `unit` reads it: address to name, a global name before one private to the unit.
 
