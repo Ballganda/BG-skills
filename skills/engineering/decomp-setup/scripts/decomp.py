@@ -602,9 +602,14 @@ def reads_as_allowed(value):
     return None
 
 
+OPTIONAL_KEYS = {  # decomp.json keys a project may leave out, and then behaves as it did before the key
+    "reference": "the reference adapter's command; no contract line gives it, so it is the user's decision",
+}
+
+
 def cmd_contract_keys(a):
     """Print the decomp.json keys the contract's lines give, for the skill upgrade. An old 'Permuter:' line
-    is read as the 'Template search:' line."""
+    is read as the 'Template search:' line. The optional keys are listed on stderr, apart from that JSON."""
     path = ROOT / "DECOMP.md"
     if not path.exists():
         die("no DECOMP.md; run /decomp-setup")
@@ -619,6 +624,8 @@ def cmd_contract_keys(a):
         die("the contract's template-search (or old permuter) line or fakematch line is missing or unclear; "
             "ask the user which it is and record the answer in the upgrade's ADR.")
     print(json.dumps({"template_search": search, "fakematch": "allowed" if fake else "forbidden"}))
+    for key, what in OPTIONAL_KEYS.items():
+        print(f"optional key `{key}`: {what}", file=sys.stderr)
 
 
 def cmd_provision(a):
@@ -1237,6 +1244,84 @@ def cmd_disasm(a):
     t, _ = read_ticket(a.id)
     environment, _ = prepare(t, judge=False)
     run_adapter("disasm", environment, expected=t["expected"], address=t["address"])
+
+
+REFERENCE_KINDS = ("call", "jump", "data")
+MASKED_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def reference_fault(out, size):
+    """What keeps the reference adapter's answer for a function of `size` bytes from its shape, or ''."""
+    if not isinstance(out, dict):
+        return "its output is not a JSON object"
+    if not (isinstance(out.get("masked_sha256"), str) and MASKED_HASH.fullmatch(out["masked_sha256"])):
+        return "`masked_sha256` must be a SHA-256 in 64 lower-case hex digits"
+    if not isinstance(out.get("references"), list):
+        return "`references` must be a list"
+    last = 0
+    for i, ref in enumerate(out["references"]):
+        ref = ref if isinstance(ref, dict) else {}
+        offset, target = ref.get("offset"), ref.get("target")
+        if not (type(offset) is int and last <= offset < size):
+            return f"reference {i}: `offset` must be a byte offset inside the function, no lower than the one before"
+        if ref.get("kind") not in REFERENCE_KINDS:
+            return f"reference {i}: `kind` must be one of {', '.join(REFERENCE_KINDS)}"
+        if not (isinstance(target, str) and target):
+            return f"reference {i}: `target` must be an address, written as inventory.json writes one"
+        last = offset
+    return ""
+
+
+def read_references(environment, t):
+    """The reference adapter's answer for function t: its masked hash and its references. Exit 1, naming the
+    adapter, when it fails or answers in another shape."""
+    command = tool_command(CFG["reference"], expected=t["expected"], address=t["address"])
+    r = launch(command, ROOT, environment)
+    if r.returncode != 0:
+        die(f"the reference adapter failed (exit {r.returncode}) on {t['id']}: {r.stderr.strip()[-2000:]}")
+    try:
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = None
+    fault = reference_fault(out, t["size"])
+    if fault:
+        die(f"the reference adapter's output for {t['id']} is wrong: {fault}")
+    return out
+
+
+def find_function(name):
+    """A ticket by id; before tickets exist, an inventory function by id, key or address."""
+    if ticket_path(name).exists():
+        return read_ticket(name)[0]
+    if not (ROOT / "inventory.json").exists():
+        die(f"no ticket {name} and no inventory.json")
+    functions = read_inventory()["functions"]
+    found = [f for f in functions if name in (f["id"], f["key"])]
+    found = found or [f for f in functions if same_address(f["address"]) == same_address(name)]
+    if len(found) != 1:
+        die(f"no one function is named {name}: {', '.join(f['id'] for f in found) or 'inventory.json holds none'}")
+    f = found[0]
+    return dict(f, expected=f.get("expected") or f"expected/{f['key']}.bin")
+
+
+def cmd_refs(a):
+    """Run the reference adapter on one function, check its answer's shape, and print it. The pipeline check
+    proves the adapter with --expect, on a function with a known reference."""
+    if not CFG.get("reference"):
+        if a.expect:
+            die("decomp.json has no `reference` adapter command, so no reference can be proven")
+        print("no reference adapter in decomp.json: nothing to check")
+        return
+    t = find_function(a.function)
+    environment, _ = prepare(t, judge=False)
+    out = read_references(environment, t)
+    if a.expect:
+        offset, kind, target = a.expect
+        if not any(r["offset"] == int(offset, 0) and r["kind"] == kind
+                   and same_address(r["target"]) == same_address(target) for r in out["references"]):
+            die(f"the reference adapter does not report the {kind} at offset {offset} to {target} in {t['id']}; "
+                f"it reports {json.dumps(out['references'])}")
+    print(json.dumps(out))
 
 
 # ---------- check trail and the template-search gate ----------
@@ -6266,6 +6351,8 @@ def main():
     x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open"); x.set_defaults(f=cmd_release)
     x = s.add_parser("inventory"); x.add_argument("--redo", action="store_true"); x.set_defaults(f=cmd_inventory)
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
+    x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
+    x.set_defaults(f=cmd_refs)
     x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
     x.add_argument("--force", action="store_true"); x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)

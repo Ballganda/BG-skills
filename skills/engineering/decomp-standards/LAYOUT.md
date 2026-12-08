@@ -25,6 +25,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 ### decomp.json
 
 - It holds the contract's commands.
+- It may hold `reference`, the command of the optional [reference adapter](#adapters). Without the key every command behaves as it did before the key existed.
 - It holds the guarded paths.
 - It holds the pragma and attribute allowlists.
 - It holds `template_search` and `fakematch`: the contract's template-search and fakematch rules, which `doctor` prints and stops without.
@@ -164,6 +165,7 @@ Commands with detail link to their section below the table.
 | `provision [--tool <name>] [--force]` | Download each tool that has a source, verify it, unpack it. See [provision](#provision) |
 | `inventory [--redo]` | Run the `inventory` adapter, after the full `doctor` checks. See [inventory](#inventory) |
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
+| `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
@@ -185,8 +187,8 @@ Commands with detail link to their section below the table.
 
 ### Machine checks and exit 6
 
-- `inventory`, `disasm`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
-- `check`, `search`, and `disasm` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `inventory`, `disasm`, `refs`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
+- `check`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -209,6 +211,7 @@ Commands with detail link to their section below the table.
 - It is for the skill upgrade.
 - It reads `DECOMP.md` and prints the `decomp.json` keys its lines give, as one JSON line (`template_search`, `fakematch`).
 - An old "Permuter:" line is read as the "Template search:" line.
+- After the JSON it lists each optional key on stderr (`reference`). No contract line gives one, so it is never part of the JSON.
 - Markdown emphasis on a bullet's name or value (bold, italic, backticks) is ignored.
 - It stops when a line is missing or unclear.
 
@@ -229,6 +232,14 @@ Commands with detail link to their section below the table.
 
 - It prints the original function's disassembly.
 - It runs the `disasm` adapter with the ticket's expected file and address.
+
+### refs
+
+- It runs the [reference adapter](#adapters) on one function and prints its JSON as one line.
+- `<function>` is a ticket id. Where no ticket has that name, it is a function of `inventory.json`, by id, key, or address.
+- It exits 1, naming the reference adapter, when the adapter fails or its output is not the expected shape.
+- `--expect <offset> <kind> <target>` also exits 1 unless that reference is among those reported. The pipeline check proves the adapter this way.
+- Without a `reference` key it says there is no reference adapter and exits 0. With `--expect` it exits 1 instead.
 
 ### next
 
@@ -1106,7 +1117,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.
@@ -1152,6 +1163,14 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - Where it does, `/decomp-setup` writes an adapter that prints both, and its pipeline check proves it.
 - **disasm** (`{expected}`, `{address}`): prints the original function's disassembly.
   - `decomp.py disasm <id>` fills the placeholders from the ticket.
+- **reference** (optional; `{expected}`, `{address}`): says what one original function refers to. Everything that depends on the architecture or the format in this lives here.
+  - It prints one JSON object on one line: `{"masked_sha256": "<64 hex digits>", "references": [{"offset": 1, "kind": "call", "target": "0x00412340"}]}`.
+  - `masked_sha256` is the lower-case SHA-256 of the function's bytes with every operand that encodes another symbol's address zeroed. An operand is what the [default relocation policy](#default-relocation-policy) calls one: only its bits are zeroed.
+  - `references` lists those operands in order of `offset`, and is empty when the function has none.
+  - `offset` is the operand's byte offset in the function, a whole number.
+  - `kind` is `call`, `jump`, or `data`.
+  - `target` is the address the operand refers to, resolved (never a displacement), written the way `inventory.json` writes an address.
+  - Exit nonzero on failure.
 - **link** (`{plan}`, `{out}`): links one whole file with the contract's linker and linker flags and writes it to `{out}`.
   - `{plan}` is a JSON file: `{"objects": [{"unit", "source", "obj", "functions": [{"id", "address", "offset", "size"}]}], "blocks": [{"offset", "size"}], "output"}`.
   - Each object is a unit built by the `build` adapter, whose functions go at their file offsets.

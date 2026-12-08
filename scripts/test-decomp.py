@@ -1365,6 +1365,140 @@ def test_disasm_stops_on_a_target_that_is_not_accepted(base):
     expect("argv" not in r.stdout, "the adapter should not run", r)
 
 
+# ---- the reference adapter ----
+
+# The fake reference adapter reads a scratch function as made by fn_bytes: each marker byte below is followed
+# by a 4-byte little-endian address, which it zeroes before it hashes and lists as a reference of that kind.
+# Every other byte is plain code. It logs each call, so a case can count them.
+REF_MARKS = {"call": 0xC1, "jump": 0xC2, "data": 0xC3}
+REFS_ADAPTER = (
+    "import hashlib, json, sys\n"
+    f"kinds = {{{', '.join(f'{v}: {k!r}' for k, v in REF_MARKS.items())}}}\n"
+    "code, found, i = bytearray(open(sys.argv[1], 'rb').read()), [], 0\n"
+    "while i < len(code):\n"
+    "    if code[i] in kinds:\n"
+    "        target = int.from_bytes(code[i + 1:i + 5], 'little')\n"
+    "        found.append({'offset': i + 1, 'kind': kinds[code[i]], 'target': f'0x{target:08X}'})\n"
+    "        code[i + 1:i + 5] = bytes(4)\n"
+    "        i += 4\n"
+    "    i += 1\n"
+    "open('.decomp/ref-calls.log', 'a').write(sys.argv[1] + ' ' + sys.argv[2] + chr(10))\n"
+    "print(json.dumps({'masked_sha256': hashlib.sha256(code).hexdigest(), 'references': found}))\n")
+REFS_CMD = '"{python}" "{tools}/refs.py" "{expected}" "{address}"'
+
+
+def fn_bytes(*parts, size=37):
+    """A scratch function's bytes: plain bytes and (kind, address) references, padded to size."""
+    out = b"".join(p if isinstance(p, bytes) else bytes([REF_MARKS[p[0]]]) + p[1].to_bytes(4, "little") for p in parts)
+    assert len(out) <= size, "the scratch function is larger than its size"
+    return out + b"\x90" * (size - len(out))
+
+
+def refs_project(base, expected=None, config=None, **kw):
+    p = Project(base, files={"tools/refs.py": REFS_ADAPTER},
+                config=dict({"reference": REFS_CMD}, **(config or {})), **kw)
+    (p.root / "expected").mkdir(exist_ok=True)
+    (p.root / "expected" / "00401000.bin").write_bytes(
+        expected or fn_bytes(b"\x55", ("call", 0x00402000), ("data", 0x00403000)))
+    return p
+
+
+def ref_calls(p):
+    log = p.root / ".decomp" / "ref-calls.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_refs_passes_when_the_adapter_reports_the_known_reference(base):
+    p = refs_project(base)
+    r = p.run("refs", TID, "--expect", "2", "call", "0x402000")
+    expect(r.returncode == 0, "the known reference is reported, so the check should pass", r)
+    got = json.loads(r.stdout.splitlines()[-1])
+    expect(got["references"] == [{"offset": 2, "kind": "call", "target": "0x00402000"},
+                                 {"offset": 7, "kind": "data", "target": "0x00403000"}], f"wrong references: {got}", r)
+    expect(got["masked_sha256"] == sha(fn_bytes(b"\x55", ("call", 0), ("data", 0))), f"wrong masked hash: {got}", r)
+    expect(ref_calls(p) == [f"expected/00401000.bin {ADDRESS}"], f"one call with the file and address: {ref_calls(p)}", r)
+
+
+def test_refs_fails_when_the_known_reference_is_not_reported(base):
+    p = refs_project(base)
+    for wrong in (("3", "call", "0x00402000"), ("2", "jump", "0x00402000"), ("2", "call", "0x00402004")):
+        r = p.run("refs", TID, "--expect", *wrong)
+        expect(r.returncode == 1 and "reference adapter" in r.stderr, f"{wrong} is not a reported reference", r)
+
+
+def test_refs_finds_a_function_in_the_inventory_before_any_ticket_exists(base):
+    p = refs_project(base)
+    shutil.rmtree(p.root / "tickets")
+    p.write("inventory.json", json.dumps({"units": [], "functions": [
+        {"address": "0x401000", "size": 37, "unit": UNIT, "scope": "in"}]}))
+    for name in (TID, "00401000", ADDRESS):
+        r = p.run("refs", name, "--expect", "2", "call", "0x00402000")
+        expect(r.returncode == 0, f"the function should be found by {name}", r)
+    r = p.run("refs", "0x00409999")
+    expect(r.returncode == 1 and "0x00409999" in r.stderr, "an unknown function should be refused", r)
+
+
+def test_refs_names_the_adapter_when_its_output_has_the_wrong_shape(base):
+    good = {"offset": 2, "kind": "call", "target": "0x00402000"}
+    digest = sha(b"masked")
+    short = lambda key: {k: v for k, v in good.items() if k != key}
+    faults = (
+        ("masked_sha256", {"references": [good]}),
+        ("masked_sha256", {"masked_sha256": "abc", "references": [good]}),
+        ("references", {"masked_sha256": digest}),
+        ("offset", {"masked_sha256": digest, "references": [short("offset")]}),
+        ("offset", {"masked_sha256": digest, "references": [dict(good, offset=37)]}),
+        ("offset", {"masked_sha256": digest, "references": [good, dict(good, offset=1)]}),
+        ("kind", {"masked_sha256": digest, "references": [short("kind")]}),
+        ("kind", {"masked_sha256": digest, "references": [dict(good, kind="branch")]}),
+        ("target", {"masked_sha256": digest, "references": [short("target")]}),
+        ("target", {"masked_sha256": digest, "references": [dict(good, target=4202496)]}),
+        ("JSON object", [good]),
+    )
+    echo = '"{python}" -c "print(open(\'.decomp/refs.json\').read())"'
+    p = refs_project(base, config={"reference": echo})
+    for word, out in faults:
+        p.write(".decomp/refs.json", json.dumps(out))
+        r = p.run("refs", TID)
+        expect(r.returncode == 1 and "reference adapter" in r.stderr and word in r.stderr and not r.stdout.strip(),
+               f"{out} should be refused, naming the adapter and {word}", r)
+    p.write(".decomp/refs.json", "not json")
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr, "text that is not JSON should be refused", r)
+    p.write(".decomp/refs.json", json.dumps({"masked_sha256": digest, "references": []}))
+    r = p.run("refs", TID)
+    expect(r.returncode == 0, "a function with no reference is a good answer", r)
+
+
+def test_refs_names_the_adapter_when_it_fails(base):
+    p = refs_project(base, config={"reference": '"{python}" -c "raise SystemExit(3)"'})
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr and "exit 3" in r.stderr, "a failed adapter", r)
+
+
+def test_refs_stops_on_a_target_that_is_not_accepted(base):
+    p = refs_project(base, target=STORE)
+    r = p.run("refs", TID)
+    expect(r.returncode == ENV_EXIT and not ref_calls(p), "a wrong target should exit 6 and run no adapter", r)
+
+
+def test_refs_passes_a_project_with_no_reference_adapter(base):
+    p = Project(base)
+    r = p.run("refs", TID)
+    expect(r.returncode == 0 and "no reference adapter" in r.stdout, "an absent key is not a failure", r)
+    r = p.run("refs", TID, "--expect", "2", "call", "0x00402000")
+    expect(r.returncode == 1 and "`reference`" in r.stderr, "a known reference cannot be proven without it", r)
+
+
+def test_contract_keys_lists_the_reference_adapter_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "the printed keys are the ones the contract's lines give", r)
+    expect("optional key `reference`" in r.stderr, "the reference adapter should be listed as optional", r)
+
+
 # ---- locks ----
 
 def test_a_claim_in_one_worktree_holds_in_every_other(base):
