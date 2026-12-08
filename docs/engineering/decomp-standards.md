@@ -40,6 +40,10 @@ The guardrails, in short:
 
 A group is exact: same size, same bytes once the address operands are masked, and the same kinds of reference in the same places. The masking comes from the project's optional reference adapter. Without that adapter, only byte-identical functions of equal size are twins. The command changes no project file; its index stays on your machine.
 
+The `port` command settles an open twin from a matched one with no model. It takes the source of a twin that is already audited and integrated, replaces the names that differ (read from the symbol map, as whole identifiers), writes the result under the open ticket's marker on its writer branch, and builds and compares it. A port is an attempt, not a match: a byte match still passes `verify` and the audit like a writer's work, and the guardrails apply to it unchanged.
+
+A port that cannot name an address prints the addresses the symbol map lacks and builds nothing, so the gap goes to repair. A port that does not match costs one compile: it leaves a note on the ticket naming the twin, the result and the bytes differing, and the ticket stays open for a writer. Each pair of ticket and donor source is tried once.
+
 ## Template search
 
 A **template** is a unit's source with choice points, each listing alternative spellings of the text at that place. The layout documents its grammar: the macros (`PERM_GENERAL`, `PERM_VAR`, `PERM_ONCE`, `PERM_INT`, `PERM_LINESWAP`, `PERM_IGNORE`), a paired form of `PERM_VAR` that makes two places vary under one choice, a label and kind per choice point, a likelihood per alternative, and the limits the tool enforces. Searches on one machine share a pool of compile slots, sample a template too large for one block from the alternatives' likelihoods, and learn across rounds (mutation and crossover of the best earlier candidates, project history, advice to stop). A **gate**, computed from the ticket's size tier and its check trail, decides when a writer may start one.

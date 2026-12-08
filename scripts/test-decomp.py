@@ -1395,7 +1395,7 @@ def fn_bytes(*parts, size=37):
 
 
 def refs_project(base, expected=None, config=None, **kw):
-    p = Project(base, files={"tools/refs.py": REFS_ADAPTER},
+    p = Project(base, files=dict({"tools/refs.py": REFS_ADAPTER}, **kw.pop("files", {})),
                 config=dict({"reference": REFS_CMD}, **(config or {})), **kw)
     (p.root / "expected").mkdir(exist_ok=True)
     (p.root / "expected" / "00401000.bin").write_bytes(
@@ -1627,6 +1627,261 @@ def test_twins_stops_on_a_target_that_is_not_accepted(base):
     p = twins_project(base, TWIN_SET, target=STORE)
     r = p.run("twins")
     expect(r.returncode == ENV_EXIT and not ref_calls(p), "a wrong target should exit 6 and run no adapter", r)
+
+
+# ---- port ----
+
+# The fake build logs each call outside the tree and copies the source into the object. The fake diff reads the
+# ticket's function in it, from its marker to the next one, and resolves each name the symbol map holds, in order.
+# It matches when those addresses are the function's own and then each reference of the expected bytes, as fn_bytes
+# wrote them. Each address that is not costs 4 bytes.
+PORT_BUILD_PY = """import sys
+open(sys.argv[3], "a").write("built" + chr(10))
+open(sys.argv[2], "w").write(open(sys.argv[1]).read())
+"""
+PORT_DIFF_PY = """import json, re, sys
+obj, expected, tid, address, symbols, report = sys.argv[1:7]
+text = open(obj).read()
+body = text[re.search(r"@decomp " + re.escape(tid) + r"(?![\\w.-])", text).end():]
+body = re.sub(r'/[*].*?[*]/|"[^"]*"', "", body.split("@decomp ")[0], flags=re.S)
+names = json.load(open(symbols))
+got = [int(names[w], 16) for w in re.findall(r"[A-Za-z_]\\w*", body) if w in names]
+code, want, i = open(expected, "rb").read(), [int(address, 16)], 0
+while i < len(code):
+    if code[i] in (0xC1, 0xC2, 0xC3):
+        want.append(int.from_bytes(code[i + 1:i + 5], "little"))
+        i += 4
+    i += 1
+wrong = sum(a != b for a, b in zip(got, want)) + abs(len(got) - len(want))
+open(report, "w").write(f"{got} {want}" + chr(10))
+print(json.dumps({"match": wrong == 0, "differ_bytes": 4 * wrong}))
+"""
+# One function like no other, and three getters: the one at 0x401300 is integrated, with its source in the unit.
+PORT_SET = {0x401000: fn_bytes(b"\x57"), 0x401200: getter(0x500008),
+            0x401300: {"bytes": getter(0x50000C), "status": "integrated"}, 0x401400: getter(0x500010)}
+PORT_NAMES = {"get_a": "0x00401200", "g_a": "0x00500008", "get_c": "0x00401300", "g_c": "0x0050000C",
+              "get_d": "0x00401400", "g_d": "0x00500010"}
+DONOR, OPEN_TWIN, LATER_TWIN = tid_at(0x401300), tid_at(0x401200), tid_at(0x401400)
+DONOR_SOURCE = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c; }}\n"
+# A donor whose port differs: it reads `extra`, a name the map holds and no twin's bytes refer to.
+EXTRA_SOURCE = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c + extra; }}\n"
+EXTRA_NAMES = dict(PORT_NAMES, extra="0x00402000")
+
+
+def port_project(base, functions=None, source=DONOR_SOURCE, names=None, reference=True, config=None):
+    """A project of twins whose build adapter logs each call. Returns (project, a function giving the number of builds)."""
+    log = Path(base) / "builds.log"
+    cfg = {"build": PY + f' "{{tools}}/port_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}"',
+           "diff": PY + ' "{tools}/port_diff.py" "{obj}" "{expected}" "{id}" "{address}" "{symbols}" "{report}"'}
+    if not reference:
+        cfg["reference"] = ""
+    p = refs_project(base, config=dict(cfg, **(config or {})), source=source,
+                     files={"tools/port_build.py": PORT_BUILD_PY, "tools/port_diff.py": PORT_DIFF_PY,
+                            "symbols.json": json.dumps(PORT_NAMES if names is None else names)})
+    set_functions(p, PORT_SET if functions is None else functions)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "inventory")
+    return p, lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def port(p, tid=OPEN_TWIN):
+    """Run `port` and return (process, its parsed JSON line or None)."""
+    r = p.run("port", tid)
+    try:
+        return r, json.loads(r.stdout.splitlines()[0])
+    except (ValueError, IndexError):
+        return r, None
+
+
+def ticket_notes(p, tid=OPEN_TWIN):
+    text = (p.root / "tickets" / UNIT / f"{tid}.md").read_text()
+    return [line for line in text.split("## Notes", 1)[1].splitlines() if line.strip()]
+
+
+def ticket_status(p, tid=OPEN_TWIN):
+    text = (p.root / "tickets" / UNIT / f"{tid}.md").read_text()
+    return next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("status:"))
+
+
+def branches(p):
+    return p.git("branch", "--format=%(refname:short)").split()
+
+
+def test_port_whose_renaming_matches_writes_the_source_on_the_writer_branch(base):
+    p, builds = port_project(base)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and (out["twin"], out["result"], out["differ_bytes"]) ==
+           (DONOR, "bytes-match", 0), "the port should print the twin used and a byte match", r)
+    expect(builds() == 1, f"a port costs one build: {builds()}", r)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written == f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n" + DONOR_SOURCE,
+           f"the renamed source stands under its marker, in address order: {written!r}", r)
+    expect(p.git("diff", "--name-only", f"main...w/{OPEN_TWIN}").split() == [SOURCE], "the branch changes one file", r)
+    expect(ticket_status(p) == "open" and not ticket_notes(p), "a port is an attempt: the ticket is as it was", r)
+    expect(p.git("status", "--porcelain", "--", "src").strip() == "", "the checkout's source is left alone", r)
+    p.run("claim", OPEN_TWIN, "--by", "port")
+    r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "the port passes the clean rebuild", r)
+    r, out = port(p, LATER_TWIN)
+    written = p.git("show", f"w/{LATER_TWIN}:{SOURCE}")
+    expect(out["result"] == "bytes-match" and written == DONOR_SOURCE +
+           f"// @decomp {LATER_TWIN}\nint get_d(void) {{ return g_d; }}\n", f"a later address goes after: {written!r}", r)
+
+
+def test_port_replaces_a_name_as_a_whole_identifier_only(base):
+    source = (f"/* @decomp {DONOR} */\n/* steer: g_c is read once */\n"
+              'int get_c(void) { int g_c_long = 0x0g_c; char *s = "g_c"; return g_c + g_c_long * my_g_c; }\n')
+    p, _ = port_project(base, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "bytes-match", "the port should match", r)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}").split(f"/* @decomp {DONOR}")[0]
+    expect(written == (f"/* @decomp {OPEN_TWIN} */\n/* steer: g_c is read once */\n"
+                       'int get_a(void) { int g_c_long = 0x0g_c; char *s = "g_c"; return g_a + g_c_long * my_g_c; }\n'),
+           f"longer identifiers, literals and the donor's comments are left alone: {written!r}", r)
+
+
+def test_port_replaces_what_stands_under_the_tickets_marker(base):
+    p, _ = port_project(base, source=f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return 0; }}\n" + DONOR_SOURCE)
+    r, out = port(p)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written == f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n" + DONOR_SOURCE,
+           f"the text under the marker is the port, and the marker stands once: {written!r}", r)
+
+
+def test_port_reads_a_name_the_object_file_decorates(base):
+    names = {"_get_a": "0x00401200", "?g_a@@3HA": "0x00500008", "_get_c": "0x00401300", "?g_c@@3HA": "0x0050000C",
+             "u0002:g_c": "0x00500008", "get_a": "0x00401200", "g_a": "0x00500008"}  # the last two for the fake diff
+    p, _ = port_project(base, names=names)
+    r, out = port(p)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written.startswith(f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n"),
+           f"the source spelling is what the two names differ in: {written!r}", r)
+
+
+def test_port_missing_a_name_in_the_symbol_map_prints_the_addresses_and_builds_nothing(base):
+    names = {k: v for k, v in PORT_NAMES.items() if k not in ("get_a", "g_a")}
+    p, builds = port_project(base, names=names)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and out["twin"] == DONOR and out["result"] == "gap"
+           and out["differ_bytes"] is None and out["missing"] == ["0x00401200", "0x00500008"],
+           "the port should print the addresses the symbol map lacks", r)
+    expect(builds() == 0 and f"w/{OPEN_TWIN}" not in branches(p), "a gap builds nothing and writes nothing", r)
+    expect(len(ticket_notes(p)) == 1 and "0x00500008" in ticket_notes(p)[0], f"the gap is noted: {ticket_notes(p)}", r)
+    expect(not p.lines("ports.jsonl"), "a gap is no try: the port runs again once the map holds the names", r)
+    port(p)
+    expect(len(ticket_notes(p)) == 1, f"the same gap is noted once: {ticket_notes(p)}", r)
+    p.write("symbols.json", json.dumps(PORT_NAMES))
+    p.git("commit", "-q", "-am", "repair")
+    r, out = port(p)
+    expect(out["result"] == "bytes-match" and builds() == 1, "with the names in the map, the port runs", r)
+
+
+def test_port_needs_no_name_for_a_target_both_twins_share(base):
+    functions = {0x401200: caller(0x402000, 0x500008), 0x401300: {"bytes": caller(0x402000, 0x50000C), "status": "integrated"}}
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ return unnamed() + g_c; }}\n"
+    p, builds = port_project(base, functions=functions, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] != "gap" and builds() == 1,
+           "0x00402000 has no name, and needs none: both twins call it", r)
+
+
+def test_port_where_one_donor_name_would_become_two_is_refused_and_builds_nothing(base):
+    functions = {0x401200: fn_bytes(b"\x56", ("data", 0x500008), ("data", 0x500010)),
+                 0x401300: {"bytes": fn_bytes(b"\x56", ("data", 0x50000C), ("data", 0x50000C)), "status": "integrated"}}
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c + g_c; }}\n"
+    p, builds = port_project(base, functions=functions, source=source)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and out["twin"] == DONOR and out["result"] == "name-conflict",
+           "one donor name for two recipient names is refused", r)
+    expect(builds() == 0 and f"w/{OPEN_TWIN}" not in branches(p), "the refusal builds nothing and writes nothing", r)
+    note = ticket_notes(p)
+    expect(len(note) == 1 and all(w in note[0] for w in (DONOR, "g_c", "g_a", "g_d")), f"the conflict is noted: {note}", r)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "already tried" in r.stderr and builds() == 0, "the same donor is not tried again", r)
+
+
+def test_port_that_differs_leaves_a_note_and_the_ticket_open(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and (out["twin"], out["result"], out["differ_bytes"]) ==
+           (DONOR, "differ", 4), "the port should print the twin used and the bytes differing", r)
+    expect(Path(out["report"]).is_file(), f"the diff report is kept for the writer: {out}", r)
+    note = ticket_notes(p)
+    expect(len(note) == 1 and all(w in note[0] for w in (DONOR, "differ", "4B")),
+           f"the note holds the twin's id, the result and the bytes differing: {note}", r)
+    expect(ticket_status(p) == "open" and f"w/{OPEN_TWIN}" not in branches(p), "the ticket stays open, with no branch", r)
+    tried = p.lines("ports.jsonl")
+    expect(len(tried) == 1 and (tried[0]["ticket"], tried[0]["twin"], tried[0]["result"], tried[0]["differ_bytes"]) ==
+           (OPEN_TWIN, DONOR, "differ", 4), f"the try is recorded: {tried}", r)
+    expect(p.temp_left() == [], f"no temp worktree is left: {p.temp_left()}", r)
+
+
+def test_port_is_tried_once_per_ticket_and_donor_source(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    expect(p.run("port").stdout.split() == [OPEN_TWIN, DONOR, LATER_TWIN, DONOR], "both open twins await a port")
+    port(p)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "already tried" in r.stderr and DONOR in r.stderr, "the second port is refused", r)
+    expect(builds() == 1 and len(ticket_notes(p)) == 1 and len(p.lines("ports.jsonl")) == 1,
+           "the refusal builds, notes and records nothing", r)
+    expect(p.run("port").stdout.split() == [LATER_TWIN, DONOR], "the tried ticket no longer awaits a port")
+    p.write(SOURCE, EXTRA_SOURCE.replace("return g_c", "return (g_c)"))
+    p.git("commit", "-q", "-am", "the donor is matched another way")
+    expect(p.run("port").stdout.split() == [OPEN_TWIN, DONOR, LATER_TWIN, DONOR], "a new donor source is a new pair")
+    r, out = port(p)
+    expect(out is not None and out["result"] == "differ" and builds() == 2, "so it is tried once more", r)
+
+
+def test_port_is_refused_without_an_audited_and_integrated_twin(base):
+    for status in ("open", "claimed", "bytes-match", "matched", "regressed"):
+        functions = PORT_SET | {0x401300: {"bytes": getter(0x50000C), "status": status}}
+        p, builds = port_project(sub(base, status), functions=functions)
+        r = p.run("port", OPEN_TWIN)
+        expect(r.returncode == 1 and "integrated" in r.stderr and not r.stdout.strip() and builds() == 0,
+               f"a twin that is {status} is no donor", r)
+        expect(p.run("port").stdout.strip() == "", f"no ticket awaits a port from a twin that is {status}")
+    p, builds = port_project(sub(base, "itself"))
+    r = p.run("port", TID)
+    expect(r.returncode == 1 and "no twins" in r.stderr, "a function like no other has no donor", r)
+    r = p.run("port", DONOR)
+    expect(r.returncode == 1 and "port needs" in r.stderr and builds() == 0, "a matched ticket is not ported", r)
+
+
+def test_port_without_the_reference_adapter_changes_only_the_functions_own_name(base):
+    functions = {0x401300: {"bytes": getter(0x500000), "status": "integrated"}, 0x401400: getter(0x500000),
+                 0x401200: getter(0x500008)}
+    names = {"get_c": "0x00401300", "get_d": "0x00401400", "g_c": "0x00500000"}
+    p, builds = port_project(base, functions=functions, names=names, reference=False)
+    r, out = port(p, LATER_TWIN)
+    expect(out is not None and (out["twin"], out["result"]) == (DONOR, "bytes-match"), "a byte-identical twin is ported", r)
+    written = p.git("show", f"w/{LATER_TWIN}:{SOURCE}")
+    expect(written == DONOR_SOURCE + f"// @decomp {LATER_TWIN}\nint get_d(void) {{ return g_c; }}\n",
+           f"only the function's own name changes: {written!r}", r)
+    expect(r.stderr.count("no reference adapter") == 1 and not ref_calls(p), "the absence is stated once", r)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "no twins" in r.stderr, "other bytes are no twin without the adapter", r)
+
+
+def test_port_that_trips_the_guardrail_scan_ends_in_guardrail(base):
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ __asm nop; return g_c; }}\n"
+    p, builds = port_project(base, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "guardrail" and "assembly" in r.stdout and builds() == 0,
+           "the scan refuses a ported source as it refuses a writer's", r)
+    expect(f"w/{OPEN_TWIN}" not in branches(p) and len(ticket_notes(p)) == 1 and "guardrail" in ticket_notes(p)[0],
+           f"it is a failed port: {ticket_notes(p)}", r)
+
+
+def test_port_refuses_a_writer_branch_that_exists_and_a_wrong_machine(base):
+    p, builds = port_project(sub(base, "branch"))
+    p.git("branch", f"w/{OPEN_TWIN}")
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and f"w/{OPEN_TWIN}" in r.stderr and builds() == 0, "a writer's branch is never overwritten", r)
+    p, builds = port_project(sub(base, "machine"))
+    expect(p.run("twins").returncode == 0, "the index is built on the accepted target")
+    p.target.write_bytes(STORE)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == ENV_EXIT and builds() == 0 and not p.lines("ports.jsonl"), "a wrong target builds nothing", r)
 
 
 # ---- locks ----
