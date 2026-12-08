@@ -1422,11 +1422,17 @@ def reference_fault(out, size):
         if not (isinstance(target, str) and target):
             return f"reference {i}: `target` must be an address, written as inventory.json writes one"
         last = offset
+    try:
+        masked = bytes.fromhex(out.get("masked_bytes"))
+    except (TypeError, ValueError):
+        masked = b""
+    if len(masked) != size or sha(masked) != out["masked_sha256"]:
+        return f"`masked_bytes` must be the function's {size} bytes in hex, the ones `masked_sha256` is the hash of"
     return ""
 
 
 def read_references(environment, t):
-    """The reference adapter's answer for function t: its masked hash and its references. Exit 1, naming the
+    """The reference adapter's answer for function t: its masked bytes, their hash and its references. Exit 1, naming the
     adapter, when it fails or answers in another shape."""
     command = tool_command(CFG["reference"], expected=t["expected"], address=t["address"])
     r = launch(command, ROOT, environment)
@@ -1484,13 +1490,14 @@ def twin_index_path():
 
 
 def twin_index():
-    """Every in-scope function by id, in address order: its size, masked hash and references.
+    """Every in-scope function by id, in address order: its size, masked hash, references and masked bytes.
 
-    Without a reference adapter the hash is that of the bytes as they are, and there are no references.
+    Without a reference adapter the hash is that of the bytes as they are, there are no references, and
+    no masked bytes are kept.
     The kept index is used while inventory.json and the adapter's command are the ones it was built from.
     """
     command = CFG.get("reference") or ""
-    stamp = {"inventory": sha((ROOT / "inventory.json").read_bytes()), "reference": command}
+    stamp = {"inventory": sha((ROOT / "inventory.json").read_bytes()), "reference": command, "format": 2}
     path = twin_index_path()
     try:
         kept = json.loads(path.read_text(encoding="utf-8"))
@@ -1511,12 +1518,17 @@ def twin_index():
         else:
             answer = {"masked_sha256": file_sha(ROOT / t["expected"]), "references": []}
         functions[f["id"]] = {"size": f["size"], "masked_sha256": answer["masked_sha256"],
-                              "references": answer["references"]}
+                              "references": answer["references"], "masked_bytes": answer.get("masked_bytes")}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"stamp": stamp, "functions": functions}), encoding="utf-8")
     os.replace(tmp, path)
     return functions
+
+
+def twin_key(f):
+    """What the twins of one group share, of an entry of the twin index."""
+    return f["size"], f["masked_sha256"], tuple((r["offset"], r["kind"]) for r in f["references"])
 
 
 def twin_groups(index):
@@ -1526,8 +1538,7 @@ def twin_groups(index):
     """
     groups = {}
     for tid, f in index.items():
-        layout = tuple((r["offset"], r["kind"]) for r in f["references"])
-        groups.setdefault((f["size"], f["masked_sha256"], layout), []).append(tid)
+        groups.setdefault(twin_key(f), []).append(tid)
     return sorted((g for g in groups.values() if len(g) > 1), key=lambda g: (-len(g), -index[g[0]]["size"]))
 
 
@@ -1923,8 +1934,11 @@ def grams(data):
 
 def cmd_similar(a):
     t, _ = read_ticket(a.id)
-    for s, o, _ in closest_solved(t, a.n):
-        print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}")
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: raw bytes are compared, and twins are the byte-identical "
+              "functions only", file=sys.stderr)
+    for s, o, _, twin in closest_solved(t, a.n):
+        print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}{' twin' if twin else ''}")
 
 
 def cmd_lock(a):
@@ -2718,7 +2732,11 @@ def shape(text):
 
 
 def closest_solved(t, n=SIMILAR_N, with_source=False):
-    """The matched functions closest to the ticket, as (closeness, ticket, the function's source) triples, closest first.
+    """The matched functions closest to the ticket, as (closeness, ticket, the function's source, whether it is
+    a twin) tuples: the twins first, then closest first.
+
+    Closeness is over the bytes with the address operands masked, from the twin index, where the project has
+    a reference adapter, and over the bytes as they are otherwise.
 
     This is the one answer `similar` prints and the bonus of `search` reads. A function's source is
     its unit's text from its marker to the next marker, read only with_source: the bonus leaves out
@@ -2735,9 +2753,12 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
     if not solved:
         return []
     try:
-        mine = grams((ROOT / t["expected"]).read_bytes())
+        raw = (ROOT / t["expected"]).read_bytes()
     except OSError:
         return []
+    index = twin_index() if CFG.get("reference") else {}
+    own = index.get(t["id"])
+    mine = grams(bytes.fromhex(own["masked_bytes"]) if own else raw)
     scored = []
     for tid in solved:
         try:
@@ -2747,7 +2768,7 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
         if o["status"] not in MATCHED:  # a match that has since regressed is no model
             continue
         try:
-            g = grams((ROOT / o["expected"]).read_bytes())
+            theirs = (ROOT / o["expected"]).read_bytes()
             text = (ROOT / o["source"]).read_text(encoding="utf-8", errors="replace") if with_source else ""
         except OSError:
             continue
@@ -2758,9 +2779,15 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
             if at is None:
                 continue
             body = text[marks[at].end():marks[at + 1].start() if at + 1 < len(marks) else len(text)]
+        other = index.get(tid)
+        if CFG.get("reference"):
+            twin = bool(own and other) and twin_key(own) == twin_key(other)
+        else:
+            twin = o["size"] == t["size"] and theirs == raw
+        g = grams(bytes.fromhex(other["masked_bytes"]) if own and other else theirs)
         if mine and g:
-            scored.append((len(mine & g) / len(mine | g), o, body))
-    return sorted(scored, key=lambda x: (-x[0], x[1]["id"]))[:n]
+            scored.append((len(mine & g) / len(mine | g), o, body, twin))
+    return sorted(scored, key=lambda x: (not x[3], -x[0], x[1]["id"]))[:n]
 
 
 def with_similar(template, near):
@@ -2770,7 +2797,7 @@ def with_similar(template, near):
     in such a function, by that function's closeness. A choice point whose alternatives all get the
     same bonus is left alone: the functions say nothing about it.
     """
-    near = [(s, f" {shape(text)} ") for s, _, text in near if s > 0]
+    near = [(s, f" {shape(text)} ") for s, _, text, _ in near if s > 0]
     parts = []
     for p in template.parts:
         if near and isinstance(p, Choice):

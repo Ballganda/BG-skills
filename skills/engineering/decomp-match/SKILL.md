@@ -16,7 +16,7 @@ Read, in this order:
 3. `PATTERNS.md`: proven idioms for this compiler.
 4. The original's disassembly: `python tools/decomp.py disasm <id>`.
 5. The unit's source file, and the shared headers it includes.
-6. `python tools/decomp.py similar <id>`: the closest solved functions. Read their source as guidance, not as a substitute for reading this one.
+6. `python tools/decomp.py similar <id>`: the closest solved functions. A line ending `twin` is the same code as yours apart from the addresses it calls and reads (without a reference adapter, the same bytes), so start from its source and check each name against your disassembly. Read the others' source as guidance, not as a substitute for reading this one.
 
 ## 2. Separate known from unknown
 
