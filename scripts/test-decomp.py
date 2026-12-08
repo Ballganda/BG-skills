@@ -1383,7 +1383,8 @@ REFS_ADAPTER = (
     "        i += 4\n"
     "    i += 1\n"
     "open('.decomp/ref-calls.log', 'a').write(sys.argv[1] + ' ' + sys.argv[2] + chr(10))\n"
-    "print(json.dumps({'masked_sha256': hashlib.sha256(code).hexdigest(), 'references': found}))\n")
+    "print(json.dumps({'masked_sha256': hashlib.sha256(code).hexdigest(), 'masked_bytes': code.hex(),\n"
+    "                  'references': found}))\n")
 REFS_CMD = '"{python}" "{tools}/refs.py" "{expected}" "{address}"'
 
 
@@ -1440,7 +1441,7 @@ def test_refs_finds_a_function_in_the_inventory_before_any_ticket_exists(base):
 
 def test_refs_names_the_adapter_when_its_output_has_the_wrong_shape(base):
     good = {"offset": 2, "kind": "call", "target": "0x00402000"}
-    digest = sha(b"masked")
+    digest = sha(bytes(37))
     short = lambda key: {k: v for k, v in good.items() if k != key}
     faults = (
         ("masked_sha256", {"references": [good]}),
@@ -1453,6 +1454,10 @@ def test_refs_names_the_adapter_when_its_output_has_the_wrong_shape(base):
         ("kind", {"masked_sha256": digest, "references": [dict(good, kind="branch")]}),
         ("target", {"masked_sha256": digest, "references": [short("target")]}),
         ("target", {"masked_sha256": digest, "references": [dict(good, target=4202496)]}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good]}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "zz" * 37}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "00" * 36}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "11" * 37}),
         ("JSON object", [good]),
     )
     echo = '"{python}" -c "print(open(\'.decomp/refs.json\').read())"'
@@ -1465,7 +1470,7 @@ def test_refs_names_the_adapter_when_its_output_has_the_wrong_shape(base):
     p.write(".decomp/refs.json", "not json")
     r = p.run("refs", TID)
     expect(r.returncode == 1 and "reference adapter" in r.stderr, "text that is not JSON should be refused", r)
-    p.write(".decomp/refs.json", json.dumps({"masked_sha256": digest, "references": []}))
+    p.write(".decomp/refs.json", json.dumps({"masked_sha256": digest, "masked_bytes": "00" * 37, "references": []}))
     r = p.run("refs", TID)
     expect(r.returncode == 0, "a function with no reference is a good answer", r)
 
@@ -1565,15 +1570,13 @@ def test_twins_of_a_ticket_lists_its_group_only(base):
 
 
 def test_twins_keeps_apart_functions_whose_references_or_size_differ(base):
-    digest = sha(b"masked")
-
-    def answer(kind, offset=2):
-        return json.dumps({"masked_sha256": digest, "references": [
+    def answer(kind, offset=2, size=37):
+        return json.dumps({"masked_sha256": sha(bytes(size)), "masked_bytes": "00" * size, "references": [
             {"offset": offset, "kind": kind, "target": "0x00402000"}]}).encode()
 
     echo = "import sys\nprint(open(sys.argv[1]).read())\n"
     p = twins_project(base, {0x401000: answer("call"), 0x401100: answer("jump"), 0x401200: answer("call", 3),
-                             0x401300: {"bytes": answer("call"), "size": 41}, 0x401400: answer("call")})
+                             0x401300: {"bytes": answer("call", size=41), "size": 41}, 0x401400: answer("call")})
     p.write("tools/refs.py", echo)
     r = p.run("twins")
     expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401400)],
@@ -1882,6 +1885,66 @@ def test_port_refuses_a_writer_branch_that_exists_and_a_wrong_machine(base):
     p.target.write_bytes(STORE)
     r = p.run("port", OPEN_TWIN)
     expect(r.returncode == ENV_EXIT and builds() == 0 and not p.lines("ports.jsonl"), "a wrong target builds nothing", r)
+
+
+# ---- similar over masked bytes ----
+
+def similar_project(base, mine, solved, reference=True):
+    """A twins project where `mine` is the project's own ticket and each of `solved` (address to bytes,
+    or to a dict as in set_functions) is a matched function. Returns (project, `similar`'s process)."""
+    functions = {0x401000: mine}
+    for address, f in solved.items():
+        functions[address] = dict(f if isinstance(f, dict) else {"bytes": f}, status="integrated")
+    p = twins_project(base, functions, reference=reference)
+    p.write("ledger/matches.jsonl", matches_ledger(*map(tid_at, solved)))
+    return p, p.run("similar", TID)
+
+
+def similar_rows(r):
+    """`similar`'s lines as (closeness, id, marked as a twin)."""
+    return [(float(w[0]), w[1], w[-1] == "twin") for w in map(str.split, r.stdout.splitlines())]
+
+
+def four_references(codes, targets):
+    """Five stretches of plain code with a reference after each of the first four."""
+    parts = [codes[0]]
+    for kind, target, code in zip(("call", "data", "call", "data"), targets, codes[1:]):
+        parts += [(kind, target), code]
+    return fn_bytes(*parts)
+
+
+CODES = [b"\x01\x02", b"\x03\x04", b"\x05\x06", b"\x07\x08", b"\x09\x0a"]
+RECODED = [b"\x0b\x0c", b"\x03\x04", b"\x05\x06", b"\x0d\x0e", b"\x09\x0a"]
+TARGETS = [0x11121314, 0x21222324, 0x31323334, 0x41424344]
+OTHER_TARGETS = [0x51525354, 0x61626364, 0x71727374, 0x7A7B7C7D]
+
+
+def test_similar_compares_the_bytes_with_the_address_operands_masked(base):
+    mine = four_references(CODES, TARGETS)
+    solved = {0x401100: four_references(RECODED, TARGETS), 0x401200: four_references(CODES, OTHER_TARGETS)}
+    _, r = similar_project(base, mine, solved)
+    got = {tid: score for score, tid, _ in similar_rows(r)}
+    expect(r.returncode == 0 and got[tid_at(0x401200)] == 1.0 > got[tid_at(0x401100)],
+           f"the same code at other addresses is closer than other code at the same addresses: {got}", r)
+    expect("reference adapter" not in r.all, "the adapter is present", r)
+    _, r = similar_project(sub(base, "raw"), mine, solved, reference=False)
+    got = {tid: score for score, tid, _ in similar_rows(r)}
+    expect(got[tid_at(0x401100)] > got[tid_at(0x401200)], f"without the adapter the raw bytes decide: {got}", r)
+    expect(r.stderr.count("no reference adapter") == 1, "the absence is stated once", r)
+
+
+def test_similar_lists_a_solved_twin_first_and_marks_it(base):
+    # The function at 0x401100 has the same masked bytes and another size, so it is as close and no twin.
+    p, r = similar_project(base, getter(0x500000), {0x401100: {"bytes": fn_bytes(b"V", ("data", 0x500004), size=41), "size": 41},
+                                                    0x401200: getter(0x500008)})
+    want = [(1.0, tid_at(0x401200), True), (1.0, tid_at(0x401100), False)]
+    expect(r.returncode == 0 and similar_rows(r) == want, f"the twin leads: {r.stdout}", r)
+    r = p.run("similar", TID)
+    expect(r.returncode == 0 and len(ref_calls(p)) == 3, f"the index answers a second call: {ref_calls(p)}", r)
+    _, r = similar_project(sub(base, "raw"), getter(0x500000),
+                           {0x401100: {"bytes": getter(0x500000), "size": 41}, 0x401200: getter(0x500000)},
+                           reference=False)
+    expect(similar_rows(r) == want, f"without the adapter the byte-identical function of equal size is the twin: {r.stdout}", r)
 
 
 # ---- locks ----
@@ -4323,6 +4386,31 @@ def test_similar_and_search_favour_the_same_function(base):
     r, _ = similar_reads(sub(base, "similar"), files, "--n", "1")
     got = [l.split()[1] for l in r.stdout.splitlines()]
     expect(got == [near], f"similar names the same function: {got}", r)
+
+
+def test_search_favours_the_function_closest_with_the_address_operands_masked(base):
+    near, files = solved_ticket(2, expected=None)
+    far, more = solved_ticket(3, source="int h(int n) { int k = 0; for (; k < n;) k++; return k; }\n", expected=None)
+    files.update(more)
+    # By raw bytes the function with the other spelling is the closer one.
+    expected = {TID: four_references(CODES, TARGETS), near: four_references(CODES, OTHER_TARGETS),
+                far: four_references(RECODED, TARGETS)}
+    listing = [{"address": f"0x{tid.split('-')[1]}", "size": 37, "unit": tid.split("-")[0], "scope": "in"}
+               for tid in expected]
+    log = Path(base) / "order.log"
+    files.update({"inventory.json": json.dumps({"units": [], "functions": listing}), "tools/refs.py": REFS_ADAPTER,
+                  "ledger/matches.jsonl": matches_ledger(near, far),
+                  "tools/search_build.py": ORDER_BUILD_PY.replace("LOG", repr(str(log)))})
+    p = search_project(base, config={"reference": REFS_CMD}, files=files)
+    (p.root / "expected").mkdir(exist_ok=True)
+    for tid, data in expected.items():
+        (p.root / "expected" / f"{tid.split('-')[1]}.bin").write_bytes(data)
+    tune(p, workers=1)
+    r, out = search(p, LOOP_SPELLINGS)
+    expect(out is not None, "search should print a summary", r)
+    order = [line.split()[1] for line in log.read_text().splitlines()[-3:]]
+    expect(order == ["tag_base", "tag_while", "tag_for"],
+           f"the spelling of the same code at other addresses is tried first: {order}", r)
 
 
 # ---------- template search: the machine-wide slot pool ----------

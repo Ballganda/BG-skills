@@ -189,7 +189,7 @@ Commands with detail link to their section below the table.
 | `revalidate [--ref <branch>] [--header <path>]` | Rebuild matched tickets on a ref; nonzero exit on any regression. See [revalidate](#revalidate) |
 | `revalidate --candidate <c/slug>` | Rebuild every matched ticket on a candidate ref. See [revalidate](#revalidate) |
 | `note <id> <text>` | Append an attempt note to a ticket |
-| `similar <id>` | Closest matched functions by byte pattern, from the tickets `ledger/matches.jsonl` names |
+| `similar <id>` | The solved twins, then the closest matched functions. See [similar](#similar) |
 | `lock <name> --by <n>` / `unlock <name>` | Exclusive lock, used for shared header and symbol map repair. See [lock and unlock](#lock-and-unlock) |
 | `link` | Link the whole binary from the reconstructed source plus raw blocks of the target. See [link](#link) |
 | `report` | Progress, attribution, learning metrics, early warning. See [report](#report) |
@@ -199,7 +199,7 @@ Commands with detail link to their section below the table.
 
 - `inventory`, `disasm`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
 - `check`, `port`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
-- `twins` runs the `doctor` checks only when it builds its index with the reference adapter, skips them the same way, and requires no compiler.
+- `twins` and `similar` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `port`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -325,6 +325,19 @@ Commands with detail link to their section below the table.
   - the branch `w/<id>` exists: a writer's work is never overwritten
 - `port` with no id lists each ready ticket (`open` or `regressed`) that has a donor not yet tried, one per line: `<ticket id> <donor id>`.
   - It reads the donors' sources from the current checkout, and changes nothing.
+
+### similar
+
+- `similar <id>` lists matched functions to read as a model for the ticket's, 3 unless `--n` says otherwise.
+- One line each: `<closeness> <id> <size>B <source>`, with `twin` at the end of a twin's line.
+- The ticket's [twins](#twins) come first, then the others, each part closest first.
+- **Closeness** is the share of 3-byte runs two functions have in common, of all the runs either has, from 0 to 1.
+  - With the [reference adapter](#adapters) it is computed over the masked bytes, so functions that differ only in the addresses they call and read are as close as equal ones.
+  - Those bytes are the twin index's, which `similar` builds when it is missing or out of date.
+  - Without a `reference` key it is computed over the raw bytes, a twin is a function of equal size and equal bytes, and `similar` says once on stderr that the reference adapter is absent.
+- The candidates are the tickets `ledger/matches.jsonl` names that are still matched. No other ticket file is read.
+- A matched function whose ticket or expected bytes cannot be read is left out.
+- It prints nothing when no matched function is left, or when the ticket has no expected bytes.
 
 ### next
 
@@ -575,7 +588,7 @@ A **template** is the unit's whole source file, `@decomp` marker included, with 
 #### Likelihood from closeness and history
 
 - Closeness to solved functions raises a likelihood.
-- An alternative written as one of the 3 matched functions `similar` ranks closest is written has its likelihood multiplied by 1 plus that function's closeness.
+- An alternative written as one of the first 3 matched functions [`similar`](#similar) lists is written has its likelihood multiplied by 1 plus that function's closeness.
 - "Is written" means the same keywords and punctuation, any names and numbers, two tokens or more.
 - That does not apply when every alternative of its choice point is so written.
 - The candidates for those 3 are the tickets `ledger/matches.jsonl` names that are still matched.
@@ -1206,7 +1219,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `similar`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.
@@ -1253,8 +1266,9 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 - **disasm** (`{expected}`, `{address}`): prints the original function's disassembly.
   - `decomp.py disasm <id>` fills the placeholders from the ticket.
 - **reference** (optional; `{expected}`, `{address}`): says what one original function refers to. Everything that depends on the architecture or the format in this lives here.
-  - It prints one JSON object on one line: `{"masked_sha256": "<64 hex digits>", "references": [{"offset": 1, "kind": "call", "target": "0x00412340"}]}`.
+  - It prints one JSON object on one line: `{"masked_sha256": "<64 hex digits>", "masked_bytes": "<hex>", "references": [{"offset": 1, "kind": "call", "target": "0x00412340"}]}`.
   - `masked_sha256` is the lower-case SHA-256 of the function's bytes with every operand that encodes another symbol's address zeroed. An operand is what the [default relocation policy](#default-relocation-policy) calls one: only its bits are zeroed.
+  - `masked_bytes` is those same bytes in hex, all of the function's, which [`similar`](#similar) compares.
   - `references` lists those operands in order of `offset`, and is empty when the function has none.
   - `offset` is the operand's byte offset in the function, a whole number.
   - `kind` is `call`, `jump`, or `data`.
