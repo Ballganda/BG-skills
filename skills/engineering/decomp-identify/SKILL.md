@@ -7,8 +7,8 @@ Find out what built a binary, from the binary. The user usually does not know, a
 
 ## Rules
 
-- **Fact or inference.** A fact is something you observed: the command and its output. An inference is a conclusion drawn from facts, naming them and carrying a confidence (`high`, `medium`, `low`). Never present an inference as a fact.
-- **Read only.** Copy nothing from the target into any public place. Download nothing: when a probe needs a toolchain that is not installed, list it as a probe for later.
+- **Fact or inference.** Every statement of what is so carries one of three marks, so a reader knows what it rests on. `observed` is a fact read from the target or this machine: the command and its output. `probe` is a fact measured by an experiment you ran: the command, its output, and its counts. `inferred` is a conclusion drawn from facts, naming them and carrying a confidence (`high`, `medium`, `low`). Never present an inference as a fact.
+- **Read only.** Copy nothing from the target into any public place. Download nothing: when a probe needs a toolchain that is not installed, or library source that is not on this machine, list it as a probe for later.
 - **Primary sources.** When a conclusion depends on a vendor fact (which product shipped linker 14.38, which version introduced a runtime function), research the fact yourself from primary sources and cite them inline in `IDENTIFY.md`, next to the claim they support. Do not start another agent for the research.
 
 ## Steps
@@ -16,6 +16,13 @@ Find out what built a binary, from the binary. The user usually does not know, a
 1. **Container.** Format, architecture, bitness, sections with sizes, entry point, timestamp, imports, exports, and every header field that carries a toolchain version. Use [SIGNALS.md](SIGNALS.md) for what each format carries.
 2. **Toolchain signatures.** Work through every signal in SIGNALS.md for this format. Note the ones that are absent, and why that matters (a stripped header is evidence too).
 3. **Runtime and libraries.** Is the runtime library linked dynamically (named in imports) or statically (recognisable functions inside)? Its version narrows the compiler. Statically linked runtime and third-party library code is the first candidate for exclusion. Run the static-runtime probe: compare the target's runtime functions with the candidate toolset's static runtime libraries and the SDK's static universal runtime, and record the closest version with the functions compared.
+
+   **Library-source probe.** Third-party library code with public source shows itself by a version string, a copyright banner, or known constant tables. Record each such library with its version and that evidence. Once step 5 has ranked the candidates, run this probe under each candidate whose toolchain is installed:
+   - Compile that version's unmodified public source with the candidate's compiler and flags, and compare each resulting function with the target's, with address operands masked (they move with the link layout).
+   - Pair a compiled function with a target function by something other than equal bytes (the strings and constants it references, its callers and callees, its order in the image), so that unequal pairs are counted too.
+   - Record per candidate: functions compared, functions equal, and which were compared.
+   - A candidate that reproduces most of a library is strong evidence for the compiler and for that library's flags. It is weaker evidence for the first-party flags, since a library is often built separately: say so beside the result. A library result alone never raises a candidate's confidence for first-party code.
+   - When the library source is not on this machine, list the probe with the library, its version, and its official source, as you list a probe whose toolchain is not installed.
 4. **Code idioms.** Sample functions across the code section and read their prologues, epilogues, calls, and stack checks for the flag signals in SIGNALS.md: optimisation level, frame pointer use, security checks, exception model, instruction set, inlining, whole-program optimisation. Function boundaries in a stripped binary: disassemble the code section, split it on alignment padding after a `ret` or unconditional `jmp`, and add call targets and relocated code pointers as further function starts. Sample from those whole functions, not from arbitrary addresses.
 5. **Rank candidates.** Each candidate is a compiler version plus a flag set, with the evidence for it and against it.
 6. **Probes.** For each candidate, the cheapest experiment that would confirm or kill it: compile a snippet with the candidate and compare an idiom (prologue shape, security check, exception handler) to the target. Run a probe only when the toolchain is already installed; otherwise list it with what to install. When only a neighbour version is installed (an earlier or later release of the same toolset), a probe on it is partial evidence, labelled `neighbour <version>`, and the probe for the exact candidate still goes in the list with what to install.
@@ -30,10 +37,11 @@ Write `IDENTIFY.md` in the project folder:
 Target: <path>, SHA-256 <hash>, <size> B. Investigated <Unix time> (<ISO 8601 date>).
 
 ## Facts
-- <fact>: `<command>` gave `<output, trimmed>`
+- observed: <fact>: `<command>` gave `<output, trimmed>`
+- probe: <result, with its counts>: `<command>` gave `<output, trimmed>`
 
 ## Inferences
-- <inference> (<confidence>): from <facts>
+- inferred: <inference> (<confidence>): from <facts>
 
 ## Signals
 Every row of the format's table in SIGNALS.md, in order.
@@ -45,6 +53,8 @@ Every row of the format's table in SIGNALS.md, in order.
 ## Probes
 - <probe>: confirms <candidate> if <observation>; needs <tool, installed or not>
 - <probe on a neighbour version>: `neighbour <version>`, partial evidence for <candidate>
+- probe: <library> <version> under <candidate>: <n> functions compared, <m> equal; compared <names or addresses>. Evidence for the compiler and this library's flags, weaker for first-party flags
+- <library> <version> not yet probed: needs <source from its official URL, or tool to install>
 
 ## Toolchain requirements
 Host: <what this machine's system needs to run the tools>
@@ -63,12 +73,12 @@ Host: <what this machine's system needs to run the tools>
 | <tool> | <version> | `<exact id the installer lists>` | <URL or installer name> |
 
 ## Exclusion signals
-- <runtime or library code found>, at <addresses>, from <evidence>
+- <runtime or library code found, with its version>, at <addresses>, from <evidence>
 
 ## Unknowns
 - <what is still unknown, and what would settle it>
 ```
 
-**Done when** every signal in SIGNALS.md for this format is recorded in the Signals section as present or absent, every candidate has a probe (a partial probe from step 6 counts, and a probe not yet run is listed with what to install), every required tool and host prerequisite has a status on this machine, every tool to install has its installer component id in the Toolset to install section, and every unknown names what would settle it. Reply to whoever started you with the top candidate, its confidence, and the path to `IDENTIFY.md`, in under 60 words.
+**Done when** every signal in SIGNALS.md for this format is recorded in the Signals section as present or absent, every candidate has a probe (a partial probe from step 6 counts, and a probe not yet run is listed with what to install), every library found has its probe run or listed, every required tool and host prerequisite has a status on this machine, every tool to install has its installer component id in the Toolset to install section, and every unknown names what would settle it. Reply to whoever started you with the top candidate, its confidence, and the path to `IDENTIFY.md`, in under 60 words.
 
-When any required tool is missing or the wrong version, add the recommended toolchain to the reply, one line per tool with its version and source, and the two ways forward: the user installs it themselves, or they ask the agent to install it and set it up for the project. You still download nothing here. The install is `decomp-setup`'s provisioning step, which gets the user's approval of each file and records the result.
+When any required tool is missing or the wrong version, or a library probe lacks its source, add what is needed to the reply (the recommended toolchain and any library source), one line each with its version and source, and the two ways forward: the user installs or fetches it themselves, or they ask the agent to and have it set up for the project. You still download nothing here. The install is `decomp-setup`'s provisioning step, which gets the user's approval of each file and records the result.
