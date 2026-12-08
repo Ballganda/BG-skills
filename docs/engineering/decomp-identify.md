@@ -33,6 +33,12 @@ A snippet shows one idiom. When the binary holds a third-party library with publ
 
 A candidate that reproduces most of a library is strong evidence for the compiler and for that library's flags. It says less about the flags of the program's own code, because a library is often built separately, so a library result alone never raises the confidence for that code.
 
+## When the exact build does not matter
+
+You may not need the exact compiler release. With two or more versions of the candidate toolset installed, the **version-equivalence probe** compiles the snippets and any library source under each and compares the code function by function. Versions that emit identical code form an **equivalence class**, recorded with the number of functions compared, and the toolchain requirements then say that any member of it is enough for the compiler.
+
+A class is a measurement over the sources compared, not a promise about code that was never compiled, and it says so. With only one version installed there is nothing to compare: a neighbour version's result stays partial evidence, and the probe is listed with the versions it would need.
+
 ## What the project reads from it
 
 `IDENTIFY.md` also carries what the rest of the decomp project depends on:
@@ -64,6 +70,7 @@ The candidate says so, with `medium` or `low` confidence and the probe that woul
 
 - Every claim in `IDENTIFY.md` is marked observed, probe, or inferred: it quotes a command and its output, or names the facts it rests on and a confidence.
 - Every library found in the binary has a count of functions matched per candidate, or a listed probe saying which source to fetch and from where.
+- With two or more toolset versions installed, it says which of them emit identical code and over how many functions; otherwise it lists the versions the comparison would need.
 - Signals that were looked for and not found are listed as absent, not left out.
 - Every candidate comes with a probe you could run.
 - Each required tool has a status on your machine: installed with its version string, wrong version, or missing.
