@@ -33,7 +33,7 @@ Each pass runs `python tools/decomp.py check <id> --category <c>`, naming its re
 | `differ` | Bytes differ | Finds the **first differing instruction**, ranks two or three hypotheses, makes one change, or a template round when the result says search is open |
 | `bytes-match` | Every byte matches locally | Commits and reports |
 
-A `check` run again with nothing changed that decides the result (source, included headers, symbol map, compiler, contract, adapters, machine) builds nothing. It prints the earlier `differ` or `bytes-match` marked `unchanged: true`, adds no attempt to the check trail, and tells the writer to make a change or stop. `--force` builds anyway.
+A `check` run again with nothing changed that decides the result (source, included headers, symbol map, compiler, contract, adapters, machine) builds nothing. It prints the earlier result marked `unchanged: true`, a `guardrail` or `build-fail` with its stored message, and tells the writer to make a change or stop. A different `--category` on the repeat is not recorded, and the output says so: a category stays with the attempt that produced the difference. The repeat is no attempt: it adds nothing to the check trail, so it cannot open template search, spend the ticket's attempt budget, or count toward escalation. `--force` builds anyway.
 
 The leading idea is **one change per iteration against the first difference**. Later differences are often echoes of the first, so chasing them wastes attempts. A change that does not lower `differ_bytes` is reverted unless it moves the first difference later. [MISMATCH.md](../../skills/engineering/decomp-match/MISMATCH.md) maps what the first difference looks like to its category and the source levers that move it.
 
