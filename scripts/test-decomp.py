@@ -1369,10 +1369,11 @@ def test_disasm_stops_on_a_target_that_is_not_accepted(base):
 
 # The fake reference adapter reads a scratch function as made by fn_bytes: each marker byte below is followed
 # by a 4-byte little-endian address, which it zeroes before it hashes and lists as a reference of that kind.
-# Every other byte is plain code. It logs each call, so a case can count them.
+# Every other byte is plain code. It logs each call, so a case can count them. Where .decomp/texts.json names a
+# reference's target, the reference carries that text.
 REF_MARKS = {"call": 0xC1, "jump": 0xC2, "data": 0xC3}
 REFS_ADAPTER = (
-    "import hashlib, json, sys\n"
+    "import hashlib, json, os, sys\n"
     f"kinds = {{{', '.join(f'{v}: {k!r}' for k, v in REF_MARKS.items())}}}\n"
     "code, found, i = bytearray(open(sys.argv[1], 'rb').read()), [], 0\n"
     "while i < len(code):\n"
@@ -1382,6 +1383,8 @@ REFS_ADAPTER = (
     "        code[i + 1:i + 5] = bytes(4)\n"
     "        i += 4\n"
     "    i += 1\n"
+    "texts = json.load(open('.decomp/texts.json')) if os.path.exists('.decomp/texts.json') else {}\n"
+    "found = [dict(f, text=texts[f['target']]) if f['target'] in texts else f for f in found]\n"
     "open('.decomp/ref-calls.log', 'a').write(sys.argv[1] + ' ' + sys.argv[2] + chr(10))\n"
     "print(json.dumps({'masked_sha256': hashlib.sha256(code).hexdigest(), 'masked_bytes': code.hex(),\n"
     "                  'references': found}))\n")
@@ -1506,10 +1509,10 @@ def test_contract_keys_lists_the_reference_adapter_as_optional(base):
 
 # ---- twins ----
 
-def twins_project(base, functions, reference=True, **kw):
+def twins_project(base, functions, reference=True, config=None, **kw):
     """A project whose inventory and expected/ hold `functions`: address to its bytes, or to a dict with
     `bytes` and any inventory or ticket field to change (`scope`, `size`, `status`)."""
-    p = refs_project(base, config=None if reference else {"reference": ""}, **kw)
+    p = refs_project(base, config=dict(config or {}, **({} if reference else {"reference": ""})), **kw)
     set_functions(p, functions)
     p.git("add", "-A")
     p.git("commit", "-q", "-m", "inventory")
@@ -1945,6 +1948,143 @@ def test_similar_lists_a_solved_twin_first_and_marks_it(base):
                            {0x401100: {"bytes": getter(0x500000), "size": 41}, 0x401200: getter(0x500000)},
                            reference=False)
     expect(similar_rows(r) == want, f"without the adapter the byte-identical function of equal size is the twin: {r.stdout}", r)
+
+
+# ---- dossier ----
+
+# The project's own function: a call, a data read of a string and a jump, with the symbol map naming all three.
+MINE = fn_bytes(b"\x55", ("call", 0x00402000), ("data", 0x00403000), ("jump", 0x00404000))
+NAMED = {"_helper": "0x402000", "u0001:greeting": "0x00403000", "_exit": "0x00404000"}
+
+
+def dossier_project(base, mine=MINE, named=NAMED, others=None, **kw):
+    p = twins_project(base, {0x401000: mine} | (others or {}), **kw)
+    p.write("symbols.json", json.dumps(named))
+    p.git("add", "-A")
+    p.git("commit", "-q", "--allow-empty", "-m", "symbols")
+    return p
+
+
+def dossier(p, tid=TID):
+    r = p.run("dossier", tid)
+    expect(r.returncode == 0 and len(r.stdout.splitlines()) == 1, "the dossier is one line of JSON", r)
+    return json.loads(r.stdout)
+
+
+def gaps(p, tid=TID):
+    r = p.run("dossier", tid, "--gaps")
+    expect(r.returncode == 0, "--gaps should exit 0", r)
+    return r.stdout.splitlines()
+
+
+def test_dossier_prints_every_field_for_a_ticket_whose_references_resolve(base):
+    p = dossier_project(base)
+    got = dossier(p)
+    expect(list(got) == ["id", "unit", "address", "size", "tier", "status", "compiler", "unresolved", "references",
+                         "strings", "twins", "similar", "last_check", "search_open", "search_reason", "notes"],
+           f"every field, in this order: {list(got)}")
+    expect([got[k] for k in ("id", "unit", "address", "size", "tier", "status", "compiler")]
+           == [TID, UNIT, ADDRESS, 37, "SMALL", "open", None], f"the ticket's own fields: {got}")
+    expect(got["unresolved"] == 0 and got["references"] == [
+        {"offset": 2, "kind": "call", "target": "0x00402000", "name": "_helper"},
+        {"offset": 7, "kind": "data", "target": "0x00403000", "name": "u0001:greeting"},
+        {"offset": 12, "kind": "jump", "target": "0x00404000", "name": "_exit"}], f"in instruction order: {got}")
+    expect(got["strings"] == [] and got["twins"] == [] and got["similar"] == [] and got["last_check"] is None
+           and got["notes"] == {"count": 0, "latest": None}, f"a fresh ticket: {got}")
+
+
+def test_dossier_names_the_units_compiler(base):
+    p = dossier_project(base, config={"compiler": "compiler", "unit_compilers": {UNIT: "other"}})
+    got = dossier(p)
+    expect(got["compiler"] == "other", f"the unit's own compiler: {got}")
+
+
+def test_dossier_counts_a_reference_the_symbol_map_does_not_name_and_gaps_lists_it(base):
+    # A name private to another unit does not name an address for this one.
+    p = dossier_project(base, named={"_helper": "0x00402000", "u0002:greeting": "0x00403000"})
+    got = dossier(p)
+    expect(got["unresolved"] == 2 and [r["name"] for r in got["references"]] == ["_helper", None, None],
+           f"two references have no name: {got}")
+    expect(gaps(p) == ["0x00403000 7 data", "0x00404000 12 jump"], f"target, offset and kind: {gaps(p)}")
+
+
+def test_dossier_gaps_prints_nothing_when_every_reference_resolves(base):
+    r = dossier_project(base).run("dossier", TID, "--gaps")
+    expect(r.returncode == 0 and r.all == "", "no unresolved reference, so no output", r)
+
+
+def test_dossier_shows_the_text_of_a_data_reference_trimmed(base):
+    p = dossier_project(base)
+    p.write(".decomp/texts.json", json.dumps({"0x00403000": "  hello, %s\n", "0x00402000": "no data reference"}))
+    got = dossier(p)
+    expect(got["strings"] == [{"offset": 7, "target": "0x00403000", "text": "hello, %s"}], f"wrong strings: {got}")
+    expect(all(set(r) == {"offset", "kind", "target", "name"} for r in got["references"]),
+           f"the text is in strings only: {got}")
+
+
+def test_refs_refuses_a_text_that_is_not_a_string(base):
+    p = refs_project(base)
+    p.write(".decomp/texts.json", json.dumps({"0x00403000": 5}))
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr and "`text`" in r.stderr, "a number is no text", r)
+
+
+def test_dossier_lists_the_twin_group_and_the_functions_similar_gives(base):
+    p = dossier_project(base, others={0x401100: caller(0x402000),
+                                      0x401200: {"bytes": MINE, "status": "integrated"},
+                                      0x401300: {"bytes": MINE, "status": "claimed"}})
+    p.write("ledger/matches.jsonl", matches_ledger(tid_at(0x401200)))
+    got = dossier(p)
+    expect(got["twins"] == [{"id": TID, "status": "open"}, {"id": tid_at(0x401200), "status": "integrated"},
+                            {"id": tid_at(0x401300), "status": "claimed"}], f"the group with statuses: {got}")
+    r = p.run("similar", TID)
+    expect(got["similar"] == [{"closeness": 1.0, "id": tid_at(0x401200), "size": 37, "source": SOURCE, "twin": True}]
+           and r.stdout == f"1.00 {tid_at(0x401200)} 37B {SOURCE} twin\n", f"what similar gives: {got}", r)
+
+
+def test_dossier_holds_the_last_check_the_search_gate_and_the_notes(base):
+    p = dossier_project(base)
+    got = dossier(p)
+    expect(got["last_check"] is None and got["search_open"] is False and "no check" in got["search_reason"],
+           f"before any check: {got}")
+    p.write(SOURCE, MARK + "int f(void) { return 2; }\n")
+    r, out = p.check()
+    expect(out is not None and out["result"] == "differ", "the check should differ", r)
+    r = p.run("check", TID, "--force", "--category", "register-allocation")
+    out = json.loads(r.stdout.splitlines()[0])
+    for text in ("first try", "second  try"):
+        expect(p.run("note", TID, text).returncode == 0, "note should pass")
+    got = dossier(p)
+    expect(got["last_check"] == {"result": "differ", "category": "register-allocation", "differ_bytes": 3,
+                                 "report": out["report"]}, f"the latest check: {got}", r)
+    expect(out["search_open"] is True and got["search_open"] == out["search_open"]
+           and got["search_reason"] == out["search_reason"], f"the gate as check prints it: {got}", r)
+    expect(got["notes"]["count"] == 2 and got["notes"]["latest"].endswith(" second try"), f"the notes: {got}")
+
+
+def test_dossier_without_the_adapter_prints_the_rest(base):
+    p = dossier_project(base, reference=False, others={0x401100: MINE})
+    got = dossier(p)
+    expect(got["references"] == got["strings"] == got["unresolved"] == "unavailable", f"no adapter: {got}")
+    expect(len(got) == 16 and [m["id"] for m in got["twins"]] == [TID, tid_at(0x401100)] and got["id"] == TID
+           and got["notes"] == {"count": 0, "latest": None}, f"every other field is printed: {got}")
+    r = p.run("dossier", TID, "--gaps")
+    expect(r.returncode == 0 and not r.stdout and "no reference adapter" in r.stderr,
+           "the gaps are unknown, which stderr says", r)
+
+
+def test_dossier_builds_nothing_and_changes_no_project_file(base):
+    build = PY + ' -c "open(\'.decomp/built\', \'w\')"'
+    p = dossier_project(base, config={"build": build},
+                        others={0x401100: {"bytes": MINE, "status": "integrated"}})
+    p.write("ledger/matches.jsonl", matches_ledger(tid_at(0x401100)))
+    before = p.git("status", "--porcelain", "-uall")
+    for args in ((), ("--gaps",)):
+        r = p.run("dossier", TID, *args)
+        expect(r.returncode == 0, "dossier should run", r)
+    expect(not (p.root / ".decomp" / "built").exists(), "no build adapter call", r)
+    expect(p.git("status", "--porcelain", "-uall") == before, "no project file is changed", r)
+    expect(len(ref_calls(p)) == 2, f"one reference call per function, then the index: {ref_calls(p)}", r)
 
 
 # ---- locks ----

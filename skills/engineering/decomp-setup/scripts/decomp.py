@@ -520,12 +520,17 @@ def edition_differs(environment, t):
             or same_address(t["address"]) in {same_address(a) for a in held if ":" in a or HEX.fullmatch(a)})
 
 
+def compiler_name(unit):
+    """The tool name the contract gives for this unit's compiler, or '' when it names none."""
+    return CFG.get("unit_compilers", {}).get(unit) or CFG.get("compiler", "")
+
+
 def compiler_for(unit):
     """The manifest tool that builds this unit: its own when the contract maps one, else the default.
 
     Stops with the environment exit when toolchain.json has no such tool for this host.
     """
-    name = CFG.get("unit_compilers", {}).get(unit) or CFG.get("compiler", "")
+    name = compiler_name(unit)
     tc = toolchain()
     if name and name not in {t["name"] for t in tc["tools"]}:
         where = f"lists only for another host than this one ({sys.platform})" if name in tc["elsewhere"] else "does not list"
@@ -1276,6 +1281,8 @@ def reference_fault(out, size):
             return f"reference {i}: `kind` must be one of {', '.join(REFERENCE_KINDS)}"
         if not (isinstance(target, str) and target):
             return f"reference {i}: `target` must be an address, written as inventory.json writes one"
+        if not isinstance(ref.get("text", ""), str):
+            return f"reference {i}: `text`, where given, must be the string its target holds"
         last = offset
     try:
         masked = bytes.fromhex(out.get("masked_bytes"))
@@ -2019,6 +2026,76 @@ def cmd_similar(a):
               "functions only", file=sys.stderr)
     for s, o, _, twin in closest_solved(t, a.n):
         print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}{' twin' if twin else ''}")
+
+
+def symbol_names(unit):
+    """The symbol map as `unit` reads it: address to name, a global name before one private to the unit.
+
+    A name private to another unit (`<unit>:<name>`) names nothing here.
+    """
+    path = ROOT / SYMBOLS
+    entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    names = {}
+    for name, address in sorted(entries.items(), key=lambda e: e[0].startswith(f"{unit}:")):
+        private = re.match(r"u\d+:", name)  # a C++ name holds `::`, which is not this prefix
+        if not private or private[0] == f"{unit}:":
+            names.setdefault(same_address(address), name)
+    return names
+
+
+def notes_of(body):
+    """The ticket's attempt notes, oldest first, as `note` writes them."""
+    section = body.partition("## Notes\n")[2].split("\n## ")[0]
+    return [line[2:] for line in section.splitlines() if line.startswith("- ")]
+
+
+def last_check(tid):
+    last = next((r for r in reversed(trail(tid)) if r["by"] == "check"), None)
+    if not last:
+        return None
+    report = check_dir(tid) / "diff.txt"
+    return {"result": last["result"], "category": last["category"] or None, "differ_bytes": last["differ_bytes"],
+            "report": str(report) if report.is_file() else None}
+
+
+def cmd_dossier(a):
+    """Print what the tool knows about one ticket, as one JSON line. It builds nothing and changes no project file."""
+    t, body = read_ticket(a.id)
+    index = twin_index()
+    if t["id"] not in index:
+        die(f"inventory.json has no in-scope function {t['id']}")
+    references = strings = unresolved = "unavailable"
+    if CFG.get("reference"):
+        found = index[t["id"]]["references"]
+        names = symbol_names(t["unit"])
+        references = [{"offset": r["offset"], "kind": r["kind"], "target": r["target"],
+                       "name": names.get(same_address(r["target"]))} for r in found]
+        strings = [{"offset": r["offset"], "target": r["target"], "text": r["text"].strip()}
+                   for r in found if r["kind"] == "data" and "text" in r]
+        unresolved = sum(r["name"] is None for r in references)
+    if a.gaps:
+        if references == "unavailable":
+            print("no reference adapter in decomp.json: unresolved references cannot be listed", file=sys.stderr)
+            return
+        for r in references:
+            if r["name"] is None:
+                print(f"{r['target']} {r['offset']} {r['kind']}")
+        return
+    group = next((g for g in twin_groups(index) if t["id"] in g), [])
+    is_open, reason = gate(t)
+    notes = notes_of(body)
+    print(json.dumps({
+        **{k: t[k] for k in ("id", "unit", "address", "size", "tier", "status")},
+        "compiler": compiler_name(t["unit"]) or None,
+        "unresolved": unresolved, "references": references, "strings": strings,
+        "twins": [{"id": tid, "status": read_ticket(tid)[0]["status"] if ticket_path(tid).is_file() else None}
+                  for tid in group],
+        "similar": [{"closeness": round(c, 2), "id": o["id"], "size": o["size"], "source": o["source"], "twin": twin}
+                    for c, o, _, twin in closest_solved(t)],
+        "last_check": last_check(t["id"]),
+        "search_open": is_open, "search_reason": reason,
+        "notes": {"count": len(notes), "latest": notes[-1] if notes else None},
+    }))
 
 
 def cmd_lock(a):
@@ -6691,6 +6768,8 @@ def main():
     x.set_defaults(f=cmd_refs)
     x = s.add_parser("twins"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_twins)
     x = s.add_parser("port"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_port)
+    x = s.add_parser("dossier"); x.add_argument("id"); x.add_argument("--gaps", action="store_true")
+    x.set_defaults(f=cmd_dossier)
     x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
     x.add_argument("--force", action="store_true"); x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
