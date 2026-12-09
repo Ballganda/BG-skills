@@ -15,7 +15,7 @@ Repairs to shared declarations and the symbol map go to one `decomp-reference` s
 
 Run from the decomp project root, on the integration branch. If there is no `decomp-start` tag, tell the user to run `/decomp-start` and stop. Call the Skill tool with `decomp-standards` first. Read `DECOMP.md`'s Models and Tracking sections once.
 
-Every subagent starts with a fresh context window and gets **pointers** (ticket path, worktree path, file paths), never pasted content. A writer's model is its size tier's; a repair runs on the models doc's Reference repair task.
+Every subagent (writer, auditor, repair) starts with a fresh context window and gets **pointers** (ticket path, worktree path, file paths), never pasted content. A writer's model is its size tier's; an auditor's is the contract's auditor model; a repair runs on the models doc's Reference repair task.
 
 ## The loop
 
@@ -66,7 +66,7 @@ Fill free writer slots (the contract's cap) from `python tools/decomp.py next --
 
 - **Gap**: `release <id> --to blocked-reference`, then `note <id> gap: <the gap line>`.
 - **Otherwise**: `verify <id> --model <writer's model> --category <reported category>`, adding `--template-round` when the writer's `attempt` line says `template` (the round's evidence is kept on this machine, so the flag works from the integration checkout), then `note <id> <result> <category> <differ bytes>: <the writer's note line>`. If the writer reported a local match but `verify` disagrees, say so in the note. If that happens twice in a project, tell the user: the writer's environment and the clean build differ.
-- **`bytes-match`**: save `git diff <integration branch>...w/<id> -- <source>` to a file, then start an auditor subagent with a fresh context window on the contract's auditor model. Give it only that file's path and the path to `GUARDRAILS.md` in `decomp-standards`. Record its one-line verdict with `audit <id> pass|fail --auditor <model> --note "<verdict>"`.
+- **`bytes-match`**: save `git diff <integration branch>...w/<id> -- <source>` to a file, then start an auditor subagent on the contract's auditor model. Give it only that file's path and the path to `GUARDRAILS.md` in `decomp-standards`. Record its one-line verdict with `audit <id> pass|fail --auditor <model> --note "<verdict>"`.
 - **Audit pass**: merge `w/<id>` into the integration branch, `integrate <id>`, record the lesson (step 6), then remove the worktree and branch.
 - **Anything else**: `release <id>`, then remove the worktree and branch. The notes carry what was learned to the next writer.
 
