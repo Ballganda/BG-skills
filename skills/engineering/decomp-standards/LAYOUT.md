@@ -54,7 +54,8 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - An absent key, an empty list, and `"None"` are the same: nothing is built under any alternate.
 - Every command stops, naming the entry, when one has no usable name, neither flags nor a compiler, or no evidence. Only the start of `revalidate --candidate` goes on, as for a pattern list.
 - A compiler that only an alternate names is needed only to build under that alternate.
-- No unit is matched under an alternate. `verify` and `search` build with the contract's flags only.
+- No unit is matched under an alternate. `search` builds with the contract's flags only.
+- `verify` judges the contract's build. It builds under an alternate only to confirm a flag claim, with `--alternate`: see [verify](#verify).
 - `check` judges the contract's build. On a difference that looks like flags it also builds under each alternate, which can end in a [flag claim](#flag-claim), never in a match.
 
 ### toolchain.json
@@ -161,6 +162,7 @@ claimed_at:
 | `open` | Ready to work | `gen-tickets`, `release` |
 | `claimed` | A writer has it (one claim per unit at a time) | `claim` |
 | `blocked-reference` | Waiting on a shared declaration fix | `release --to blocked-reference` |
+| `blocked-contract` | Parked on a confirmed [flag claim](#flag-claim) until the contract names the unit's flags; never a match | `verify --alternate` |
 | `bytes-match` | Clean build matched every byte; audit pending | `verify` |
 | `matched` | Audit passed; counts toward progress | `audit pass` |
 | `integrated` | Merged into the integration branch | `integrate` |
@@ -177,10 +179,15 @@ All lines are JSON, one per line, with Unix times.
   - `model` is what `verify --model` was given: the writer's model, or `twin-port` for a [`port`](#port)'s source, which no model wrote.
   - `debt` is the count of [debt](GUARDRAILS.md#debt) lines per kind in the source `verify` judged, such as `{"steering": 1, "pointer-arithmetic": 2}`, and `{}` when there is none.
   - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
+  - `flag_claim`, the alternate's name, is added only to the attempt of a flag claim that [`verify --alternate`](#verify) confirmed. Its `result` is `differ`.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
-- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`).
+- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`, `flag-claim`).
   - `blocked-at-dispatch`: [`release --gap-list`](#claim-and-release) blocked the ticket. A block by any other `release` records nothing.
   - `unblocked`: `release` reopened a `blocked-reference` ticket.
+  - `flag-claim`: [`verify --alternate`](#verify) confirmed a flag claim in a clean tree and parked the ticket.
+  - A `flag-claim` event also holds `unit`, `alternate`, `source_sha256` (the source on the writer's branch), `evidence`, and `attempt`.
+  - Its `evidence` is the path of the diff report of the alternate's build, `ledger/evidence/<attempt id>.<alternate>.txt`.
+  - It is no match: `matches.jsonl` gains nothing.
   - A `link` event also holds `result`: `pass`, `mismatch`, or `fail` when a source unit did not build or the adapter failed.
   - A `link` event also holds `edition`.
   - A `link` event also holds `units`: the units linked from source.
@@ -218,7 +225,7 @@ Commands with detail link to their section below the table.
 | `search <id> <template file>` | One template round: try every candidate of a template, report the closest. See [search](#search) |
 | `search <id> --stop` | Stop the ticket's background search. See [search](#search) |
 | `search <id> --detail '<choice code>'` | Print one candidate of the ticket's last round. See [search](#search) |
-| `verify <id> --model <m> [--category <c>] [--template-round]` | Rebuild the writer's branch in a clean worktree, compare bytes, record the attempt. See [verify](#verify) |
+| `verify <id> --model <m> [--category <c>] [--template-round] [--alternate <name>]` | Rebuild the writer's branch in a clean worktree, compare bytes, record the attempt. See [verify](#verify) |
 | `audit <id> pass\|fail --auditor <m>` | Record the auditor's verdict; `pass` records the match |
 | `integrate <id>` | Mark a merged match integrated |
 | `revalidate [--ref <branch>] [--header <path>]` | Rebuild matched tickets on a ref; nonzero exit on any regression. See [revalidate](#revalidate) |
@@ -420,6 +427,7 @@ Commands with detail link to their section below the table.
 - It builds the [twin index](#twins) when it is missing or out of date.
   - Without a `reference` key it says once on stderr that the reference adapter is absent.
 - `--first` lists that ready ticket first and records an `out-of-order` event. It is refused for a ticket awaiting a port.
+- A `blocked-contract` ticket is never listed, and `--first` refuses it. It holds no claim, so its unit's other tickets are listed, one writer per unit as ever.
 
 ### claim and release
 
@@ -502,7 +510,7 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
 - After the JSON line, a claim prints one line telling the writer to stop, commit, and report `local: differ`, category `optimization`, with the alternate's name.
 - The tool keeps the claim's checkpoint in `.decomp/claim/<ticket id>/`: the source that matched, and `claim.json` with its hash. A later claim of the ticket replaces it. A check without a claim leaves it.
 - A claim never opens template search: see [the gate](#the-gate). `search` never builds under an alternate.
-- Nothing is recorded in the ledger, and no status changes.
+- `check` records nothing in the ledger and changes no status. Only [`verify --alternate`](#verify), in a clean tree, records a claim.
 
 ### search
 
@@ -533,6 +541,21 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
   - `unix`.
 - The fields of `attempts.jsonl` are unchanged.
 - It refuses, recording nothing, when this machine keeps no round for the ticket.
+- `--alternate <name>` confirms a writer's [flag claim](#flag-claim). The coordinator passes the alternate the writer reported.
+  - It exits 1, building and recording nothing, for a name the contract's [alternates](#alternate-flag-sets) do not list.
+  - It exits 6, building and recording nothing, when the alternate's compiler is not usable on this machine.
+  - The guarded-path check, the guardrail scan and the contract's build run first, as without the option.
+  - A `bytes-match` under the contract's flags is an ordinary match. Nothing is built under the alternate and no claim is recorded.
+  - A `guardrail` or a `build-fail` is an ordinary one too, with no build under the alternate.
+  - On a `differ` it builds the same clean tree once under the alternate and compares.
+  - When that build differs or fails, no claim is recorded and nothing of it is kept: the attempt is an ordinary difference.
+  - When it equals the original in every byte, the claim is confirmed. The attempt is still recorded as `differ`, with `flag_claim`.
+  - A confirmed claim records a `flag-claim` event (see [Records](#records)) and moves the ticket from `claimed` to `blocked-contract`.
+  - That move ends the ticket's claim and frees its unit. The writer's branch is left as it is: it holds the source the claim proves.
+  - The JSON line gains `flag_claim` (the name, or `null` when no claim was confirmed) and, on a confirmed claim, `status`.
+  - The exit is 4 with or without a claim, as for any difference: a flag claim is never a match.
+  - A `blocked-contract` ticket is refused by `claim`, `release`, `audit` and `integrate`, and no count takes it for a match.
+- Without `--alternate`, `verify` is as it was: nothing is built under an alternate, and its output and records gain no field.
 
 ### revalidate
 
@@ -592,7 +615,7 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
   - The line lists each `claimed`, `bytes-match` or `matched` ticket with its claimant (`<id> <claimant>`, comma-separated), or `none`.
 - It prints one `state:` line computed from ticket statuses.
   - `finished`: every in-scope ticket is `revalidated`.
-  - `stuck`: not finished, and every remaining ticket is `blocked-reference` or `regressed`.
+  - `stuck`: not finished, and every remaining ticket is `blocked-reference`, `blocked-contract` or `regressed`.
   - `more`: anything else.
 - It prints one `milestone:` line.
   - It says `due` when the in-scope bytes of units fully matched reach the link milestone.
@@ -1370,7 +1393,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
   - Empty: build with the contract's flags, as without the placeholder.
   - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
-  - Only `alternates` and the trial of a [flag claim](#flag-claim) pass a name.
+  - Only `alternates`, the trial of a [flag claim](#flag-claim), and [`verify --alternate`](#verify) pass a name.
   - Under a name, `{compiler}` is the set's compiler where it names one.
   - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.

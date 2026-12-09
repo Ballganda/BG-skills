@@ -68,6 +68,9 @@ When the gap check blocked a ticket, go to step 2 for it if no repair is running
 ### 5. Judge each report
 
 - **Gap**: `release <id> --to blocked-reference`, then `note <id> gap: <the gap line>`.
+- **Flag claim** (the writer's `note` reads `flag claim: <alternate>`, with `local: differ` and category `optimization`): `verify <id> --model <writer's model> --category optimization --alternate <that alternate>`, then the note as in the next bullet. The alternate's name is the writer's report of one of the contract's alternates, never a flag you chose: `verify` refuses a name the contract does not list, and then judge the report without `--alternate`. Read `flag_claim` in the JSON line `verify` prints:
+  - **The alternate's name**: the clean tree confirmed the claim. The tool recorded it and parked the ticket as `blocked-contract`. It is evidence that the unit's flags are wrong, and never a match: start no auditor. Do not `release` the ticket (it holds no claim now), never escalate it, and start no further writer for it: `next` no longer lists it. Remove the worktree and **keep the branch `w/<id>`**: it holds the source the claim proves. Only the user changes the flags, through `/decomp-setup`.
+  - **`null`**: the clean tree does not match under the alternate, so there is no claim. Judge `result` as for any other report, and say in the note that `verify` disagreed with the claim.
 - **Otherwise**: `verify <id> --model <writer's model> --category <reported category>`, adding `--template-round` when the writer's `attempt` line says `template` (the round's evidence is kept on this machine, so the flag works from the integration checkout), then `note <id> <result> <category> <differ bytes>: <the writer's note line>`. If the writer reported a local match but `verify` disagrees, say so in the note. If that happens twice in a project, tell the user: the writer's environment and the clean build differ.
 - **`bytes-match`**: save `git diff <integration branch>...w/<id> -- <source>` to a file, then start an auditor subagent on the contract's auditor model. Give it only that file's path, the path to `GUARDRAILS.md` in `decomp-standards`, and the entries of `leftover_patterns` and `comment_ban_patterns` where `decomp.json` has them. Record its one-line verdict with `audit <id> pass|fail --auditor <model> --note "<verdict>"`.
 - **Audit pass**: merge `w/<id>` into the integration branch, `integrate <id>`, record the lesson (step 6), then remove the worktree and branch.
@@ -95,10 +98,10 @@ After the revalidation step, run `python tools/decomp.py report` and read its `m
 
 ## Finish
 
-Report only numbers that `python tools/decomp.py report` printed: bytes and functions matched, the change since this run began, credit per model, open problems, and blocked tickets. Relay the `state:` line as the tool printed it; never decide the state yourself. Then give the next input for that state:
+Report only numbers that `python tools/decomp.py report` printed: bytes and functions matched, the change since this run began, credit per model, open problems, and blocked tickets, with the `blocked-contract` count from the `status:` line as the tickets parked on a flag claim. Where any is parked, tell the user that `/decomp-setup` is where the unit's flags change. Relay the `state:` line as the tool printed it; never decide the state yourself. Then give the next input for that state:
 
 - **more**: run `/decomp-run` again. Say how many bytes and functions remain, from the report.
-- **stuck**: name the blocked and regressed tickets, and tell the user to resolve what blocks them (a reference gap, a regression, or a machine that can build them) before running again.
+- **stuck**: name the blocked, parked and regressed tickets, and tell the user to resolve what blocks them (a reference gap, a flag claim that `/decomp-setup` settles, a regression, or a machine that can build them) before running again.
 - **finished**: nothing is left to run. State the link result (`pass`, or `mismatch` with its first differing offset and owner), or, when the link exited 7, that a whole-binary link is not available for this target.
 
 If any `sync` exited 6, repeat the line it printed.
