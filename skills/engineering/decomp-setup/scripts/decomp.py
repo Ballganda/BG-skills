@@ -548,7 +548,8 @@ def edition_differs(environment, t):
 
 def compiler_name(unit):
     """The tool name the contract gives for this unit's compiler, or '' when it names none."""
-    return CFG.get("unit_compilers", {}).get(unit) or CFG.get("compiler", "")
+    own, named = CFG.get("unit_compilers", {}).get(unit), unit_alternate(unit)
+    return own or (named and alternates()[named].get("compiler")) or CFG.get("compiler", "")
 
 
 def compiler_for(unit):
@@ -655,6 +656,7 @@ OPTIONAL_KEYS = {  # decomp.json keys a project may leave out, and then behaves 
     "comment_ban_patterns": "comments to refuse; the user decides each entry",
     "placeholder_patterns": "names counted as debt; the user decides each entry",
     "alternates": "other flag sets the evidence left plausible; the user decides each entry",
+    "unit_alternates": "the alternate each unit is built under, once the user accepted its flag claims; the user decides each entry",
 }
 
 
@@ -693,6 +695,22 @@ def alternates():
             reject('it needs its "evidence"')
         found[name] = e
     return found
+
+
+def unit_alternate(unit):
+    """The name of the alternate the contract builds this unit under, or '' when it names none (the contract's own flags).
+
+    Stops, naming the key, when `unit_alternates` is not a map of unit to one of the contract's alternates.
+    """
+    named = CFG.get("unit_alternates")
+    if named is None or named == "None":
+        return ""
+    if not isinstance(named, dict):
+        die('decomp.json `unit_alternates` must be "None" or a map of unit to the name of one of its `alternates`')
+    name = named.get(unit, "")
+    if name and name not in alternates():
+        die(f"decomp.json `unit_alternates` gives unit {unit} the alternate `{name}`, which `alternates` does not list")
+    return name
 
 
 def pattern_list(key):
@@ -881,6 +899,12 @@ def event_unblocked(tid):
     append("events.jsonl", {"unix": now(), "ticket": tid, "event": "unblocked"})
 
 
+def event_unparked(t, alternate):
+    """A parked ticket returned to the coordinator because the contract now names its claimed alternate for the unit."""
+    append("events.jsonl", {"unix": now(), "ticket": t["id"], "event": "unparked", "unit": t["unit"],
+                            "alternate": alternate})
+
+
 def event_flag_claim(t, alternate, source_sha256, evidence, attempt):
     """A flag claim that `verify` confirmed in a clean tree: evidence about the unit's flags, never a match."""
     append("events.jsonl", {"unix": now(), "ticket": t["id"], "event": "flag-claim", "unit": t["unit"],
@@ -923,6 +947,7 @@ EVENTS = {  # event: its Move
     "block": Move(("claimed",), "blocked-reference", UNCLAIMED),
     "unblock": Move(("blocked-reference",), "open", {}),
     "park": Move(("claimed",), "blocked-contract", UNCLAIMED),
+    "unpark": Move(("blocked-contract",), "claimed", {}),
     "bytes-match": Move(("claimed",), "bytes-match", {}),
     "audit-pass": Move(("bytes-match",), "matched", {}),
     "audit-fail": Move(("bytes-match",), "claimed", {}),
@@ -962,6 +987,7 @@ RECORDS = {  # event: what the move writes to the ledger
     "block": lambda t, gap_list=False: gap_list and event_blocked_at_dispatch(t["id"]),
     "unblock": lambda t: event_unblocked(t["id"]),
     "park": event_flag_claim,
+    "unpark": event_unparked,
     "integrate": lambda t: event_integrated(t["id"]),
     "revalidate-pass": lambda t: event_revalidated(t["id"]),
     "regress": lambda t: event_regressed(t["id"]),
@@ -1364,6 +1390,7 @@ def scan(text, headers=(), shared=()):
 
 
 def fill(template, t, compiler, obj, report, tree, source=None, alternate=""):
+    alternate = alternate or unit_alternate(t["unit"])  # a unit the user moved to an alternate is built under it
     return expand(
         template, id=t["id"], unit=t["unit"], source=source or t["source"], expected=t["expected"],
         address=t["address"], obj=obj, report=report,
@@ -1394,7 +1421,8 @@ def adapter(template, t, compiler, obj, report, tree, environment, source=None, 
 def build_unit(environment, t, compiler, tree, source, objdir, report="", alternate=""):
     """Run the build adapter on source (as the template should see it) into objdir. Returns (obj, failure log or '').
 
-    alternate names one of the contract's alternate flag sets. Only a flag claim's trial gives one.
+    alternate names one of the contract's alternate flag sets. Only a flag claim's trial gives one; with none,
+    the unit's own set is used: the alternate the contract's `unit_alternates` names for it, else the contract's flags.
     """
     obj = str(Path(objdir) / f"{t['unit']}.obj")
     b = adapter(CFG["build"], t, compiler, obj, report, tree, environment, source, alternate)
@@ -1645,6 +1673,25 @@ def take_lock(name, by):
 def cmd_claim(a):
     move(a.id, "claim", by=a.by)
     print(f"claimed {a.id}")
+
+
+def cmd_unpark(a):
+    """Return a parked ticket to the coordinator once the contract names its claimed alternate for the unit.
+
+    The ticket is then claimed, and the ordinary `verify` and audit judge its kept branch. One that does not
+    match is released to open as any other. A ticket whose unit's flags did not change stays parked.
+    """
+    t, _ = read_ticket(a.id)
+    refuse_unless(t, "unpark")
+    claim = next((e for e in reversed(records("events.jsonl")) if e["event"] == "flag-claim" and e["ticket"] == a.id), None)
+    if not claim:
+        die(f"{a.id} is blocked-contract with no flag claim on record; nothing names the flags it waits for")
+    named = unit_alternate(t["unit"])
+    if named != claim["alternate"]:
+        die(f"{a.id} stays blocked-contract: its flag claim is for the alternate `{claim['alternate']}`, and the "
+            f"contract builds unit {t['unit']} under {'`' + named + '`' if named else 'its own flags'}. "
+            "The user accepts a unit's flags through /decomp-setup.")
+    print(f"{a.id} -> {move(a.id, 'unpark', by=a.by, alternate=claim['alternate'])}")
 
 
 def cmd_release(a):
@@ -2313,6 +2360,8 @@ def try_alternates(environment, t, compiler, tree):
     usable = {x["name"] for x in toolchain()["tools"]} - set(environment.unusable)
     tried, matched, skipped = [], [], []
     for name, entry in alternates().items():
+        if name == unit_alternate(t["unit"]):  # already the unit's own build
+            continue
         own = entry.get("compiler") or compiler
         if own and own not in usable:
             skipped.append(name)
@@ -2887,7 +2936,7 @@ def cmd_link(a):
         for unit, mine in sorted(source.items()):
             t = next(t for t in ts if t["unit"] == unit)
             obj = objdir / f"{unit}.obj"
-            b = adapter(CFG["build"], t, built_with[unit], str(obj), "", tree, environment)
+            b = adapter(CFG["build"], t, built_with[unit], str(obj), "", tree, environment, alternate=unit_alternate(unit))
             if b.returncode != 0:
                 why = f"unit {unit} did not build: {(b.stderr or b.stdout)[-2000:]}"
                 break
@@ -5768,7 +5817,7 @@ def search_context(t, compiler, tree, text):
             h.update(str(part).encode("utf-8", errors="replace") + b"\0")
 
     entry = next((x for x in toolchain()["tools"] if x["name"] == compiler), None)
-    put(t["id"], compiler, CFG["build"], CFG["diff"], json.dumps(entry, sort_keys=True))
+    put(t["id"], compiler, CFG["build"], CFG["diff"], json.dumps(entry, sort_keys=True), unit_alternate(t["unit"]))
     put(json.dumps([CFG.get(k) for k in PATTERN_KEYS]))  # a cached score never outlives a list that now refuses it
     for rel in [t["expected"], SYMBOLS] + beside(tree, t["source"], text):
         f = Path(tree) / rel
@@ -7548,6 +7597,7 @@ def main():
     s.add_parser("gen-tickets").set_defaults(f=cmd_gen_tickets)
     x = s.add_parser("next"); x.add_argument("--n", type=int, default=3); x.add_argument("--first"); x.add_argument("--reason"); x.set_defaults(f=cmd_next)
     x = s.add_parser("claim"); x.add_argument("id"); x.add_argument("--by", required=True); x.set_defaults(f=cmd_claim)
+    x = s.add_parser("unpark"); x.add_argument("id"); x.add_argument("--by", required=True); x.set_defaults(f=cmd_unpark)
     x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open")
     x.add_argument("--gap-list", action="store_true"); x.set_defaults(f=cmd_release)
     x = s.add_parser("inventory"); x.add_argument("--redo", action="store_true"); x.set_defaults(f=cmd_inventory)

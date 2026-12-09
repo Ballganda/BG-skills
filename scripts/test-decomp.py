@@ -4805,7 +4805,7 @@ FLAGGED = MARK + "int f(void) { int WRONG_now; return 1; } /* FLAGS speed */\n" 
 CLAIM_FIELDS = ("alternates_tried", "alternates_skipped", "flag_claim")
 
 
-def claim_project(base, alternates=("speed", "size"), source=FLAGGED, config=None, **kw):
+def claim_project(base, alternates=("speed", "size"), source=FLAGGED, config=None, diff_py=None, **kw):
     """A project whose fakes honour an alternate's name. `alternates` are names, or the value of the contract's
     key (None leaves the key out). Returns (project, a function giving the builds so far, by alternate)."""
     log = Path(base) / "alternate-builds.log"
@@ -4816,7 +4816,7 @@ def claim_project(base, alternates=("speed", "size"), source=FLAGGED, config=Non
     if alternates is not None:
         cfg["alternates"] = alternates
     p = Project(base, config=dict(cfg, **(config or {})), source=source,
-                files={"tools/claim_build.py": CLAIM_BUILD_PY, "tools/claim_diff.py": CLAIM_DIFF_PY}, **kw)
+                files={"tools/claim_build.py": CLAIM_BUILD_PY, "tools/claim_diff.py": diff_py or CLAIM_DIFF_PY}, **kw)
     return p, lambda: log.read_text().splitlines() if log.exists() else []
 
 
@@ -5209,6 +5209,98 @@ def test_flag_next_omits_a_parked_ticket_and_offers_its_unit_to_one_writer(base)
     expect(r.returncode == 1 and "not a ready ticket" in r.stderr, "a parked ticket is never put first", r)
     r = p.run("claim", second, "--by", "w2")
     expect(r.returncode == 0 and listed(p.run("next", "--n", "5")) == [], "one writer per unit still holds", r)
+
+
+# ---- a parked ticket after the unit's flags change: `unpark`, then the ordinary verify and audit ----
+
+# Differs under any alternate when the source says ONLYPLAIN, so a match under the contract's flags can regress.
+LOSS_DIFF_PY = CLAIM_DIFF_PY.replace(
+    'n = 0 if name and "FLAGS " + name in text else text.count("WRONG")',
+    'n = 0 if name and "FLAGS " + name in text else text.count("WRONG") + (3 if name and "ONLYPLAIN" in text else 0)')
+
+
+def accept_flags(p, unit_alternates):
+    """The contract naming each unit's flags: what a candidate merged by /decomp-setup leaves in decomp.json."""
+    p.write("decomp.json", config_with(p, unit_alternates=unit_alternates))
+
+
+def parked(base, **kw):
+    p, builds, held = claimed_branch(base, **kw)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract", "the ticket is parked", r)
+    return p, builds, held
+
+
+def test_flag_unpark_after_the_contract_names_the_alternate_verifies_the_kept_branch(base):
+    p, builds, held = parked(base)
+    accept_flags(p, {UNIT: "speed"})
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 0 and p.status() == "claimed" and p.claims() == {TID: "c1"},
+           "the ticket returns to the coordinator, who holds the unit", r)
+    before = builds()
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "the ordinary verify records a match", r)
+    expect(builds()[len(before):] == ["speed"], f"it builds under the unit's flags and no other: {builds()}")
+    expect(p.status() == "bytes-match" and flag_claims(p) == flag_claims(p)[:1], "the claim event stays as it was", r)
+    r = p.run("audit", TID, "pass", "--auditor", "a1")
+    expect(r.returncode == 0 and p.status() == "matched" and len(p.lines("matches.jsonl")) == 1,
+           "the ordinary audit makes it a match like any other", r)
+
+
+def test_flag_unpark_leaves_a_ticket_parked_when_its_units_flags_did_not_change(base):
+    for d, (contract, why) in each(base, [({}, "no flags named"), ({UNIT: "size"}, "another alternate"),
+                                          ({"u0009": "speed"}, "another unit")]):
+        p, builds, held = parked(d)
+        accept_flags(p, contract)
+        r = p.run("unpark", TID, "--by", "c1")
+        expect(r.returncode == 1 and "blocked-contract" in r.stderr and "speed" in r.stderr,
+               f"{why}: unpark refuses and names the claimed alternate", r)
+        expect(p.status() == "blocked-contract" and p.claims() == {} and not p.lock_file(f"unit-{UNIT}").exists(),
+               f"{why}: the ticket stays parked and holds nothing")
+        r = report_of(p)
+        expect(len(claim_lines_of(r)) == 1, f"{why}: report still lists the claim", r)
+
+
+def test_flag_unpark_refuses_a_ticket_that_is_not_parked(base):
+    p, builds, held = claimed_branch(base)
+    accept_flags(p, {UNIT: "speed"})
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 1 and f"{TID} is claimed" in r.stderr, "only a parked ticket is unparked", r)
+
+
+def test_flag_parked_ticket_that_does_not_match_under_the_changed_flags_returns_to_open(base):
+    p, builds, held = parked(base)
+    p.write("decomp.json", config_with(p, unit_alternates={UNIT: "speed"}, banned=["WRONG_now"]))  # a rule the source trips
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 0, "the contract names the claimed flags, so the ticket returns", r)
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 4 and p.status() == "claimed", "the kept branch differs under the accepted flags", r)
+    r = p.run("release", TID)
+    expect(r.returncode == 0 and p.status() == "open", "the coordinator returns the ticket to open", r)
+    expect(p.lines("matches.jsonl") == [] and p.claims() == {}, "no match is recorded and nothing is held")
+
+
+def test_flag_changed_flags_rebuild_the_units_matches_and_a_changed_byte_is_a_regression(base):
+    p, builds = claim_project(base, source=MARK + "int f(void) { return 1; } /* ONLYPLAIN */\n", status="integrated",
+                              diff_py=LOSS_DIFF_PY)
+    p.write("expected/00401000.bin", "old\n")
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "started")
+    p.git("tag", "decomp-start")
+    p.branch("c/flags", {"decomp.json": config_with(p, unit_alternates={UNIT: "speed"})})
+    r = p.run("revalidate", "--candidate", "c/flags")
+    expect(r.returncode == 5 and f"REGRESSED {TID}" in r.stdout, "a match whose bytes differ under the flags regresses", r)
+    expect(builds()[-1] == "speed", f"the rebuild used the unit's flags: {builds()}")
+    p.branch("c/other", {"decomp.json": config_with(p, unit_alternates={"u0009": "speed"})})
+    r = p.run("revalidate", "--candidate", "c/other")
+    expect(r.returncode == 0 and builds()[-1] == "-", f"another unit's flags leave this unit's build as it was: {builds()}", r)
+
+
+def test_flag_contract_without_unit_alternates_builds_every_unit_as_before(base):
+    p, builds, held = claimed_branch(base)
+    r = p.run("verify", TID, "--model", "m")
+    expect(builds() == ["-"], f"no name is passed to the build adapter: {builds()}", r)
 
 
 def test_a_search_round_adds_one_attempt_to_the_trail(base):
