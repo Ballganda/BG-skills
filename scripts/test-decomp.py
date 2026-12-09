@@ -1710,7 +1710,7 @@ def test_contract_keys_lists_the_reference_adapter_as_optional(base):
 
 def twins_project(base, functions, reference=True, config=None, **kw):
     """A project whose inventory and expected/ hold `functions`: address to its bytes, or to a dict with
-    `bytes` and any inventory or ticket field to change (`scope`, `size`, `status`)."""
+    `bytes` and any inventory or ticket field to change (`scope`, `size`, `status`, `unit`, `tier`)."""
     p = refs_project(base, config=dict(config or {}, **({} if reference else {"reference": ""})), **kw)
     set_functions(p, functions)
     p.git("add", "-A")
@@ -1722,11 +1722,12 @@ def set_functions(p, functions):
     listed_functions = []
     for address, f in functions.items():
         f = f if isinstance(f, dict) else {"bytes": f}
-        size, scope = f.get("size", 37), f.get("scope", "in")
-        listed_functions.append({"address": f"0x{address:08X}", "size": size, "unit": UNIT, "scope": scope})
+        size, scope, unit = f.get("size", 37), f.get("scope", "in"), f.get("unit", UNIT)
+        listed_functions.append({"address": f"0x{address:08X}", "size": size, "unit": unit, "scope": scope})
         (p.root / "expected" / f"{address:08X}.bin").write_bytes(f["bytes"])
         if scope == "in":
-            add_ticket(p, UNIT, f"{address:08X}", "SMALL", size, f"0x{address:08X}", f.get("status", "open"))
+            add_ticket(p, unit, f"{address:08X}", f.get("tier", "SMALL"), size, f"0x{address:08X}",
+                       f.get("status", "open"))
     p.write("inventory.json", json.dumps({"units": [], "functions": listed_functions}))
 
 
@@ -2087,6 +2088,74 @@ def test_port_refuses_a_writer_branch_that_exists_and_a_wrong_machine(base):
     p.target.write_bytes(STORE)
     r = p.run("port", OPEN_TWIN)
     expect(r.returncode == ENV_EXIT and builds() == 0 and not p.lines("ports.jsonl"), "a wrong target builds nothing", r)
+
+
+# ---- next with twins ----
+
+def spread(*members):
+    """Functions for set_functions, each in a unit of its own, so that next may list every one of them.
+    A member is (address, size, the parts fn_bytes takes), then any fields to change.
+    The one at 0x401000 keeps the project's first unit."""
+    return {address: dict({"bytes": fn_bytes(*parts, size=size), "size": size,
+                           "unit": UNIT if address == 0x401000 else f"u{address >> 8:04x}"}, **dict(*fields))
+            for address, size, parts, *fields in members}
+
+
+def getting(data):
+    return b"V", ("data", data)
+
+
+def calling(target):
+    return b"U", ("call", target)
+
+
+def next_keys(p):
+    r = p.run("next", "--n", "20")
+    expect(r.returncode == 0, "next should list", r)
+    return r, [tid.split("-")[1] for tid in listed(r)]
+
+
+def test_next_lists_more_open_twins_before_a_smaller_ticket_with_fewer(base):
+    alike, done = (b"X",), {"status": "integrated"}
+    p = twins_project(base, spread(
+        (0x401000, 10, (b"W",)),
+        (0x401100, 20, getting(0x500000)), (0x401200, 20, getting(0x500004)),
+        (0x401300, 30, calling(0x402000)), (0x401400, 30, calling(0x402100)), (0x401500, 30, calling(0x402200)),
+        # a large group whose other members are matched, with no source in the unit to port from
+        (0x401600, 41, alike), (0x401700, 41, alike, done), (0x401800, 41, alike, done), (0x401900, 41, alike, done)))
+    r, got = next_keys(p)
+    expect(got == ["00401300", "00401400", "00401500", "00401100", "00401200", "00401000", "00401600"],
+           f"two open twins, then one, then none by size: {got}", r)
+
+
+def test_next_keeps_size_then_address_among_equal_open_twins(base):
+    p = twins_project(base, spread(
+        (0x401000, 30, getting(0x500000)), (0x401100, 30, getting(0x500004)),
+        (0x401200, 20, calling(0x402000)), (0x401300, 20, calling(0x402100))))
+    r, got = next_keys(p)
+    expect(got == ["00401200", "00401300", "00401000", "00401100"], f"size, then address: {got}", r)
+
+
+def test_next_lists_a_smaller_tier_first_whatever_the_twin_counts(base):
+    p = twins_project(base, spread(
+        (0x401000, 20, getting(0x500000)), (0x401100, 20, getting(0x500004)), (0x401200, 20, getting(0x500008)),
+        (0x401300, 4, (b"W",), {"tier": "TINY"})))
+    r, got = next_keys(p)
+    expect(got == ["00401300", "00401000", "00401100", "00401200"], f"TINY first: {got}", r)
+
+
+def test_next_holds_a_ticket_with_an_untried_matched_twin_until_its_port_fails(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [tid_at(0x401000)], "both open twins await a port", r)
+    r = p.run("next", "--first", OPEN_TWIN, "--reason", "user asked")
+    expect(r.returncode == 1 and DONOR in r.stderr and "port" in r.stderr and not events(p),
+           "--first offers no writer a ticket a port may settle", r)
+    expect(builds() == 0, f"next builds nothing: {builds()}", r)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "differ", "the port should differ", r)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [OPEN_TWIN], "once its port failed, a writer gets it", r)
 
 
 # ---- similar over masked bytes ----
