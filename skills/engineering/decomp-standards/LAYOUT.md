@@ -157,6 +157,7 @@ Out-of-scope functions (`library`, `compiler`, `asm-origin`, `excluded`) get no 
 All lines are JSON, one per line, with Unix times.
 
 - `attempts.jsonl`: `id`, `ticket`, `unix`, `model`, `tier`, `result` (`build-fail`, `differ`, `bytes-match`, `guardrail`, `audit-fail`), `category`, `differ_bytes`, `evidence`, `source_sha256`, `debt`.
+  - `model` is what `verify --model` was given: the writer's model, or `twin-port` for a [`port`](#port)'s source, which no model wrote.
   - `debt` is the count of [debt](GUARDRAILS.md#debt) lines per kind in the source `verify` judged, such as `{"steering": 1, "pointer-arithmetic": 2}`, and `{}` when there is none.
   - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
@@ -293,6 +294,8 @@ Commands with detail link to their section below the table.
 - Run it from the integration checkout, as `verify` is.
 - **A port is an attempt, not a match.** A byte match still passes `verify`, the audit and integration, as a writer's does.
   - The one-file rule, the guardrail scan and the fakematch rule apply to a ported source unchanged.
+  - `/decomp-run` ports between repair and dispatch: `claim <id> --by twin-port`, `port <id>`, then `verify <id> --model twin-port` on a byte match.
+  - It releases a `gap` to `blocked-reference`, and any other result to `open`.
 - The ticket is `open`, `regressed` or `claimed`, and `port` never changes its status.
 - **Donor.** Only a twin that is `integrated` or `revalidated` is a donor, so a guardrail failure is found once and not copied.
   - Its source is read from the integration branch.

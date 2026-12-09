@@ -2044,6 +2044,72 @@ def test_port_whose_renaming_matches_writes_the_source_on_the_writer_branch(base
            f"// @decomp {LATER_TWIN}\nint get_d(void) {{ return g_d; }}\n", f"a later address goes after: {written!r}", r)
 
 
+def claim_and_port(p):
+    """What the coordinator runs for a ticket that awaits a port: claim it, then port it."""
+    r = p.run("claim", OPEN_TWIN, "--by", "twin-port")
+    expect(r.returncode == 0, "the ticket is claimed", r)
+    return port(p)
+
+
+def test_port_match_verified_as_twin_port_is_recorded_with_that_model(base):
+    p, builds = port_project(base)
+    claim_and_port(p)
+    r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+    expect(r.returncode == 0 and ticket_status(p) == "bytes-match" and builds() == 2,
+           f"verify rebuilds the ported source itself: {builds()} builds", r)
+    got = [(a["ticket"], a["model"], a["result"]) for a in p.lines("attempts.jsonl")]
+    expect(got == [(OPEN_TWIN, "twin-port", "bytes-match")], f"the attempt names the model: {got}", r)
+    expect(not p.lines("matches.jsonl"), "it is no match before the audit", r)
+    r = p.run("audit", OPEN_TWIN, "pass", "--auditor", "other")
+    got = [(m["ticket"], m["model"]) for m in p.lines("matches.jsonl")]
+    expect(r.returncode == 0 and got == [(OPEN_TWIN, "twin-port")], f"the audited match is credited: {got}", r)
+    p.git("merge", "-q", "--no-edit", f"w/{OPEN_TWIN}")
+    r = p.run("integrate", OPEN_TWIN)
+    expect(r.returncode == 0 and ticket_status(p) == "integrated", "it integrates as a writer's does", r)
+
+
+def test_port_source_that_fails_verify_is_not_recorded_as_a_match(base):
+    asm = f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ __asm nop; return g_a; }}\n"
+    for d, (want, path, text) in each(base, [
+            ("differ", "symbols.json", json.dumps(dict(PORT_NAMES, g_a="0x00500400"))),  # the clean rebuild
+            ("guardrail", SOURCE, asm)]):  # the scan
+        p, _ = port_project(d)
+        r, out = claim_and_port(p)
+        expect(out is not None and out["result"] == "bytes-match", "the port matches before the change", r)
+        if path == SOURCE:  # the ported branch holds a refused source
+            p.git("checkout", "-q", f"w/{OPEN_TWIN}")
+        (p.root / path).write_text(text, newline="\n")
+        p.git("commit", "-q", "-m", "change", "--", path)
+        p.git("checkout", "-q", "main")
+        r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+        got = [(a["model"], a["result"]) for a in p.lines("attempts.jsonl")]
+        expect(r.returncode == 4 and got == [("twin-port", want)], f"verify should end in {want}: {got}", r)
+        expect(ticket_status(p) == "claimed" and not p.lines("matches.jsonl"), f"{want} is no match", r)
+        r = p.run("audit", OPEN_TWIN, "pass", "--auditor", "other")
+        expect(r.returncode == 1 and not p.lines("matches.jsonl"), f"and no audit can make {want} one", r)
+
+
+def test_port_gap_released_is_blocked_reference_with_the_gap_note(base):
+    p, builds = port_project(base, names={k: v for k, v in PORT_NAMES.items() if k != "g_a"})
+    r, out = claim_and_port(p)
+    expect(out is not None and out["result"] == "gap" and builds() == 0, "the port should find a gap", r)
+    r = p.run("release", OPEN_TWIN, "--to", "blocked-reference")
+    note = ticket_notes(p)
+    expect(r.returncode == 0 and ticket_status(p) == "blocked-reference", "the release blocks the ticket", r)
+    expect(len(note) == 1 and "gap:" in note[0] and "0x00500008" in note[0], f"the port's note stays: {note}", r)
+    expect(p.run("port").stdout.split() == [LATER_TWIN, DONOR], "a blocked ticket awaits no port", r)
+
+
+def test_port_that_differs_released_goes_to_a_writer(base):
+    p, _ = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r, out = claim_and_port(p)
+    expect(out is not None and out["result"] == "differ", "the port should differ", r)
+    r = p.run("release", OPEN_TWIN)
+    expect(r.returncode == 0 and ticket_status(p) == "open" and len(ticket_notes(p)) == 1, "open, with its note", r)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [OPEN_TWIN], "next gives it to a writer", r)
+
+
 def test_port_replaces_a_name_as_a_whole_identifier_only(base):
     source = (f"/* @decomp {DONOR} */\n/* steer: g_c is read once */\n"
               'int get_c(void) { int g_c_long = 0x0g_c; char *s = "g_c"; return g_c + g_c_long * my_g_c; }\n')
