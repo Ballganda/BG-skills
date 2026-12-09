@@ -41,6 +41,7 @@ Each pass runs `python tools/decomp.py check <id> --category <c>`, naming its re
 | `build-fail` | The source does not compile | Fixes its own source, or stops with a `gap` if a shared declaration is at fault |
 | `guardrail` | The scan quoted a line that breaks a rule | Rewrites it in plain form; an attribute the original needed is a `gap` for the contract |
 | `differ` | Bytes differ | Finds the **first differing instruction**, ranks two or three hypotheses, makes one change, or a template round when the result says search is open |
+| `differ` with `flag_claim` | The source matches every byte under one of the contract's alternate flag sets, and not under the contract's flags | Stops, commits, and reports `local: differ`, category `optimization`, with the alternate's name |
 | `bytes-match` | Every byte matches locally | Commits and reports |
 
 A `check` run again with nothing changed that decides the result (source, included headers, symbol map, compiler, contract, adapters, machine) builds nothing. It prints the earlier result marked `unchanged: true`, a `guardrail` or `build-fail` with its stored message, and tells the writer to make a change or stop. A different `--category` on the repeat is not recorded, and the output says so: a category stays with the attempt that produced the difference. The repeat is no attempt: it adds nothing to the check trail, so it cannot open template search, spend the ticket's attempt budget, or count toward escalation. `--force` builds anyway.
@@ -48,6 +49,22 @@ A `check` run again with nothing changed that decides the result (source, includ
 Each result also lists the unit's **debt**: shortcuts the project accepts but counts, such as a `fakematch:` steering line, a field reached by pointer arithmetic, or a name matching the contract's placeholder patterns. Debt never blocks a match. The writer removes it where the evidence allows, while it still holds the function, and reports a field the shared headers lack as a reference gap.
 
 The leading idea is **one change per iteration against the first difference**. Later differences are often echoes of the first, so chasing them wastes attempts. A change that does not lower `differ_bytes` is reverted unless it moves the first difference later. [MISMATCH.md](../../skills/engineering/decomp-match/MISMATCH.md) maps what the first difference looks like to its category and the source levers that move it.
+
+## The flag claim: when the flags are wrong, not the source
+
+A project's flags are often inferred, and parts of a binary are commonly built with other flags than the rest. A writer whose source is right in a unit whose flags are wrong can never match, and without a test it would spend its whole budget steering code toward the wrong flags.
+
+Where the contract lists **alternates** (the other flag sets the evidence left plausible), `check` runs that test. On a `differ` it builds the same source once under each alternate when one of these holds:
+
+| Trigger | Why |
+| --- | --- |
+| The writer passed `--category optimization` | It read a difference no source change reaches, such as an exception or unwind frame on one side only |
+| The last three attempts show no fall in `differ_bytes` | The writer is stuck |
+| The writer passed `--alternates` | It asked outright |
+
+When an alternate's build equals the original in every byte, the result carries `flag_claim` with that alternate's name. That is a **flag claim**: evidence that the unit's flags are wrong. It is never a match. The result stays `differ`, with the byte count of the contract's build, and the tool keeps the source that proves the claim, with its hash, in `.decomp/claim/<ticket id>/` on this machine. The writer stops, commits its source, and reports the alternate. It never picks a flag itself: flags still change only through [decomp-setup](./decomp-setup.md).
+
+A first differing check with no category tries no alternate, and neither does a check that matches, fails to build, or is refused. Each alternate costs one build and one comparison, once per source: an unchanged check replays the claim and builds nothing, and a change to the contract's alternates builds again. A claim keeps template search closed, and a template round never builds under an alternate. With no alternates in the contract, `check` behaves as it did before.
 
 ## The template step
 
@@ -77,6 +94,10 @@ That is by design. `check` records nothing; the writer's local result does not c
 
 A local declaration would compile, and might even match, but it would leave every other function that touches the same struct compiling against the wrong one. The auditor fails a unit file that defines a type a shared header should own. The ticket moves to `blocked-reference`, and [decomp-reference](./decomp-reference.md) fixes the shared declaration once for every ticket that needs it.
 
+**It reported a flag claim. Is the function matched?**
+
+No. A function that matches only under an alternate is never counted as matched: every match is built with the flags the contract records. The claim tells you the unit's flags are suspect. Changing them is your decision, through [decomp-setup](./decomp-setup.md), which measures the change against every existing match before it lands.
+
 **It stopped on exit 6. What should it have done?**
 
 Nothing in the source. Exit 6 always means the machine, not the code: the target edition, a host prerequisite, or a tool differs from the contract, or this edition holds the function differently from the expected bytes. `doctor` names the difference, and the provisioning step of [decomp-setup](./decomp-setup.md) restores the toolchain. A ticket the local edition holds differently waits for a machine whose edition holds it unchanged.
@@ -87,6 +108,7 @@ Nothing in the source. Exit 6 always means the machine, not the code: the target
 - Each attempt's note names one change and what it did to the byte count, and no note repeats an approach an earlier note already tried.
 - `differ_bytes` falls across attempts, or the first difference moves later.
 - The branch touches one file, the unit source, plus at most an added include.
+- A `flag_claim` ends the writer's work on the ticket at once, with the alternate named in its note and no template round after it.
 - A missing field or callee address comes back as a `gap` naming an address and instruction, never as a new struct in the unit file.
 - The reply is six short lines, not a narrative.
 

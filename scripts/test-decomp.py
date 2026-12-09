@@ -4605,6 +4605,223 @@ def test_gate_is_reported_closed_when_the_contract_disallows_template_search(bas
     expect(out["search_open"] is False and "contract" in out["search_reason"], f"check should say why: {out}")
 
 
+# ---------- flag claims ----------
+
+# The fakes of a check that tries the alternates. The build logs each call outside the tree, as the alternate's
+# name or `-` for the contract's own build, and writes the name into the object. The diff scores 2 bytes per
+# WRONG, and none when the source says it matches under the set the object was built with: `FLAGS <name>`.
+CLAIM_BUILD_PY = """import sys
+source, obj, log = sys.argv[1:4]
+name = sys.argv[4] if len(sys.argv) > 4 else ""
+open(log, "a").write((name or "-") + chr(10))
+text = open(source).read()
+if "SYNTAX_ERROR" in text:
+    sys.exit("error C2143: syntax error")
+open(obj, "w").write(text + chr(10) + "alternate=" + name + chr(10))
+"""
+CLAIM_DIFF_PY = """import json, sys
+text = open(sys.argv[1]).read()
+name = text.rsplit("alternate=", 1)[1].strip()
+n = 0 if name and "FLAGS " + name in text else text.count("WRONG")
+open(sys.argv[2], "w").write("built under " + (name or "the contract's flags") + chr(10))
+print(json.dumps({"match": n == 0, "differ_bytes": 2 * n}))
+"""
+FLAGGED = MARK + "int f(void) { int WRONG_now; return 1; } /* FLAGS speed */\n"  # 2 bytes off, equal under `speed`
+CLAIM_FIELDS = ("alternates_tried", "alternates_skipped", "flag_claim")
+
+
+def claim_project(base, alternates=("speed", "size"), source=FLAGGED, config=None, **kw):
+    """A project whose fakes honour an alternate's name. `alternates` are names, or the value of the contract's
+    key (None leaves the key out). Returns (project, a function giving the builds so far, by alternate)."""
+    log = Path(base) / "alternate-builds.log"
+    cfg = {"build": PY + f' "{{tools}}/claim_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}" "{{alternate}}"',
+           "diff": PY + ' "{tools}/claim_diff.py" "{obj}" "{report}"'}
+    if isinstance(alternates, tuple):
+        alternates = [flag_set(name, "-" + name) for name in alternates]
+    if alternates is not None:
+        cfg["alternates"] = alternates
+    p = Project(base, config=dict(cfg, **(config or {})), source=source,
+                files={"tools/claim_build.py": CLAIM_BUILD_PY, "tools/claim_diff.py": CLAIM_DIFF_PY}, **kw)
+    return p, lambda: log.read_text().splitlines() if log.exists() else []
+
+
+def test_flag_first_differing_check_without_a_category_builds_under_no_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p)
+    expect(builds() == ["-"], f"only the contract's build: {builds()}")
+    expect(out["result"] == "differ" and not any(k in out for k in CLAIM_FIELDS), f"nothing about alternates: {out}")
+    expect(not (p.root / ".decomp" / "claim").exists(), "no checkpoint is kept")
+
+
+def test_flag_check_with_the_optimization_category_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p, "--category", "optimization")
+    expect(builds() == ["-", "speed", "size"], f"one build under each alternate, in the contract's order: {builds()}")
+    expect(out["alternates_tried"] == ["speed", "size"], f"the output names those tried: {out}")
+    for category in sorted(set(GATE_CLOSES) - {"optimization", "build-fail"}):
+        p, builds = claim_project(sub(base, category))
+        checked(p, "--category", category)
+        expect(builds() == ["-"], f"{category} tries no alternate: {builds()}")
+
+
+def test_flag_check_after_three_attempts_with_no_fall_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base, source=STUCK)
+    for n, want in enumerate((["-"], ["-"] * 2, ["-"] * 3 + ["speed", "size"])):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+        expect(builds() == want, f"attempt {n + 1}: {builds()}")
+    expect(out["alternates_tried"] == ["speed", "size"] and "flag_claim" not in out,
+           f"no alternate matched, so there is no claim: {out}")
+    expect(not (p.root / ".decomp" / "claim").exists(), "no checkpoint is kept without a claim")
+    p, builds = claim_project(sub(base, "falling"), source=STUCK)
+    for wrong in (3, 2, 1):
+        check_with(p, wrong)
+    expect(builds() == ["-"] * 3, f"a falling count is no stall: {builds()}")
+
+
+def test_flag_check_with_the_explicit_option_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p, "--alternates")
+    expect(builds() == ["-", "speed", "size"] and out["flag_claim"] == "speed", f"{builds()}: {out}")
+    expect(trail(p)[-1]["category"] == "", f"the option gives the attempt no category: {trail(p)}")
+
+
+def test_flag_check_that_matches_fails_to_build_or_is_refused_tries_no_alternate(base):
+    for (result, source, per_check), args in itertools.product(
+            FAILURES + (("bytes-match", CLEAN, 1),), (("--alternates",), ("--category", "optimization"))):
+        p, builds = claim_project(sub(base, f"{result}{args[0]}"), source=source)
+        out = checked(p, *args)
+        expect(out["result"] == result and builds() == ["-"] * per_check, f"{result} {args}: {builds()}")
+        expect(not any(k in out for k in CLAIM_FIELDS), f"{result} {args}: nothing about alternates: {out}")
+
+
+def test_flag_claim_names_the_alternate_and_the_result_stays_differ(base):
+    p, builds = claim_project(base)
+    r = p.run("check", TID, "--category", "optimization")
+    out = json.loads(r.stdout.splitlines()[0])
+    expect(r.returncode == 0 and out["flag_claim"] == "speed", "the claim names the alternate that matched", r)
+    expect((out["result"], out["differ_bytes"]) == ("differ", 2), "the result is the contract's build's", r)
+    expect(Path(out["report"]).read_text() == "built under the contract's flags\n",
+           f"the report is the contract's build's: {Path(out['report']).read_text()!r}")
+    expect("`speed`" in r.stdout.splitlines()[1] and "local: differ" in r.stdout.splitlines()[1],
+           "a line after the JSON tells the writer to stop and what to report", r)
+    got = trail(p)
+    expect(len(got) == 1 and (got[0]["result"], got[0]["differ_bytes"], got[0]["category"]) == ("differ", 2, "optimization"),
+           f"one attempt, a difference: {got}")
+    expect(not (p.root / "ledger").exists() and p.status() == "open", "a claim records no match")
+    expect(p.temp_left() == [], f"no temp folder is left: {p.temp_left()}")
+
+
+def test_flag_claim_keeps_the_source_that_matched_and_its_hash(base):
+    p, builds = claim_project(base)
+    held = (p.root / SOURCE).read_bytes()
+    checked(p, "--category", "optimization")
+    kept = p.root / ".decomp" / "claim" / TID
+    claim = json.loads((kept / "claim.json").read_text())
+    expect((kept / "u0001.c").read_bytes() == held, "the checkpoint holds the source that matched")
+    expect((claim["ticket"], claim["alternate"], claim["source"], claim["source_sha256"])
+           == (TID, "speed", SOURCE, sha(held)), f"the checkpoint names its claim: {claim}")
+    expect(p.git("status", "--porcelain") == "", "the checkpoint is never something git would commit")
+    p.write(SOURCE, STUCK)
+    out = checked(p, "--category", "optimization")
+    expect("flag_claim" not in out and (kept / "u0001.c").read_bytes() == held,
+           f"a later check without a claim leaves the checkpoint: {out}")
+
+
+def test_flag_claim_matching_under_two_alternates_names_the_first_and_keeps_both(base):
+    p, builds = claim_project(base, source=FLAGGED + "/* FLAGS size */\n")
+    out = checked(p, "--alternates")
+    claim = json.loads((p.root / ".decomp" / "claim" / TID / "claim.json").read_text())
+    expect(out["flag_claim"] == "speed" and claim["matched"] == ["speed", "size"], f"{out}: {claim}")
+
+
+def test_flag_claim_does_not_open_template_search(base):
+    p, builds = claim_project(base)
+    for n in range(3):
+        p.write(SOURCE, FLAGGED + f"/* {n} */\n")
+        out = checked(p)
+    expect(out["flag_claim"] == "speed", f"the stall tried the alternates: {out}")
+    expect(out["search_open"] is False and "flag claim" in out["search_reason"], f"the claim keeps the gate closed: {out}")
+    r, summary = search(p, MATCHING)
+    expect(r.returncode == 1 and summary is None and "flag claim" in r.stderr, "search refuses with the reason", r)
+    p, builds = claim_project(sub(base, "none"), source=STUCK)
+    for n in range(3):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+    expect("flag_claim" not in out and out["search_open"] is True, f"a stall without a claim opens it as before: {out}")
+
+
+def test_flag_template_round_builds_under_no_alternate(base):
+    p, builds = claim_project(base, source=STUCK)
+    checked(p, "--category", "register-allocation")
+    r, out = search(p, NEVER)
+    expect(out is not None and out["counts"]["compiled"] >= 1, "the round should build candidates", r)
+    expect(len(builds()) > 1 and set(builds()) == {"-"}, f"every build is the contract's: {builds()}")
+
+
+def test_flag_unchanged_check_replays_the_claim_and_builds_nothing(base):
+    p, builds = claim_project(base)
+    first = p.run("check", TID, "--category", "optimization")
+    records = trail(p)
+    again = p.run("check", TID)
+    out = json.loads(again.stdout.splitlines()[0])
+    expect(builds() == ["-", "speed", "size"] and trail(p) == records, f"the repeat builds and records nothing: {builds()}")
+    expect(out["unchanged"] is True and out["flag_claim"] == "speed" and out["alternates_tried"] == ["speed", "size"]
+           and (out["result"], out["differ_bytes"]) == ("differ", 2), f"the repeat replays the claim: {out}")
+    expect(again.stdout.splitlines()[1:] == first.stdout.splitlines()[1:], "the claim's line is printed again", again)
+    out = checked(p, "--force", "--category", "optimization")
+    expect(builds() == ["-", "speed", "size"] * 2 and out["flag_claim"] == "speed" and "unchanged" not in out,
+           f"--force builds under the contract's flags and each alternate again: {builds()}")
+
+
+def test_flag_check_builds_again_after_the_contracts_alternates_change(base):
+    p, builds = claim_project(base)
+    checked(p, "--category", "optimization")
+    contract = json.loads((p.root / "decomp.json").read_text())
+    p.write("decomp.json", json.dumps(dict(contract, alternates=[flag_set("small", "-small"), flag_set("speed", "-speed")])))
+    out = checked(p, "--category", "optimization")
+    expect("unchanged" not in out and builds() == ["-", "speed", "size", "-", "small", "speed"],
+           f"the same source builds again, under the new alternates: {builds()}")
+    expect(out["flag_claim"] == "speed" and len(trail(p)) == 2, f"it is a new attempt: {out}")
+
+
+def test_flag_unchanged_check_tries_the_alternates_once_when_asked(base):
+    for d, args in each(base, (("--category", "optimization"), ("--alternates",))):
+        p, builds = claim_project(d)
+        checked(p)
+        records = trail(p)
+        out = checked(p, *args)
+        expect(builds() == ["-", "speed", "size"], f"{args}: each alternate is built, the contract's build is not: {builds()}")
+        expect(out["unchanged"] is True and out["flag_claim"] == "speed" and trail(p) == records,
+               f"{args}: it is no attempt, and it carries the claim: {out}")
+        expect("alternate" in out["note"] and "nothing was built" not in out["note"], f"{args}: the note says so: {out}")
+        again = checked(p, *args)
+        expect(builds() == ["-", "speed", "size"] and again["flag_claim"] == "speed"
+               and "nothing was built" in again["note"], f"{args}: asked again, it builds nothing: {again}")
+
+
+def test_flag_check_skips_an_alternate_whose_compiler_is_not_usable_here(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p, builds = claim_project(base, [other, flag_set("speed")], config={"compiler": "compiler"},
+                              manifest=two_compilers(), installed=("compiler",))
+    out = checked(p, "--alternates")
+    expect(builds() == ["-", "speed"] and out["alternates_skipped"] == ["next"] and out["alternates_tried"] == ["speed"],
+           f"the check goes on without the alternate it cannot build: {out}")
+    expect(out["flag_claim"] == "speed", f"the others are still tried: {out}")
+
+
+def test_flag_contract_without_alternates_checks_as_before(base):
+    for d, value in each(base, [None, "None", []]):
+        p, builds = claim_project(d, value)
+        for n, args in enumerate((("--category", "optimization"), ("--alternates",), (), ())):
+            p.write(SOURCE, FLAGGED + f"/* {n} */\n")
+            out = checked(p, *args)
+            expect(set(out) == {"result", "differ_bytes", "report", "search_open", "search_reason", "debt"},
+                   f"{value!r} {args}: the output is as before: {out}")
+        expect(builds() == ["-"] * 4, f"{value!r}: only the contract's builds: {builds()}")
+        expect(not (p.root / ".decomp" / "claim").exists(), f"{value!r}: no checkpoint")
+
+
 def test_a_search_round_adds_one_attempt_to_the_trail(base):
     p = search_project(base)
     r, out = search(p, NEVER)
