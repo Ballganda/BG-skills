@@ -391,6 +391,7 @@ Commands with detail link to their section below the table.
   - `search_reason`
   - `debt`: the [debt](GUARDRAILS.md#debt) in the unit's source, a list of `{"kind", "line", "text"}` by line number, empty when there is none
 - `debt` covers the whole unit file and no header. It changes neither `result` nor the exit status.
+- A unit source that defines a type whose name a file under `include/` defines is refused with `guardrail` ([guardrail 5](GUARDRAILS.md)), whether or not the source includes that file.
 - The report path is one per ticket: each `check` of the ticket that builds replaces the report.
 - The file exists after every `check`, and is empty when the diff did not run (a guardrail refusal, a build failure).
 
@@ -400,6 +401,7 @@ A `check` whose inputs are those of the earlier one builds nothing.
 
 - The input fingerprint is one hash over what decides the result:
   - the unit's source text, and every project header it includes, directly or through another header
+  - the shared type names the source defines again, so a header it does not include counts too
   - the symbol map, the ticket's expected file and address
   - the unit's compiler, and the commands and rules in `decomp.json`
   - every file under `tools/`, so a changed adapter script builds
@@ -452,6 +454,12 @@ A `check` whose inputs are those of the earlier one builds nothing.
 - `revalidate [--ref <branch>] [--header <path>]` rebuilds matched tickets on a ref.
 - With `--header`, it rebuilds only those that include that header, directly or through another.
 - It exits nonzero on any regression.
+- A [refusal](GUARDRAILS.md#debt) rule that a matched ticket trips is [`legacy` debt](GUARDRAILS.md#debt), never a regression by itself.
+  - The ticket is still rebuilt, and while its bytes match it prints `LEGACY <id> on <ref>: <refusal>`, one line per refusal.
+  - It moves and exits as for any match, and records nothing about the debt.
+  - Bytes that differ, or a build that fails, are a regression.
+  - On a repair or candidate ref, a violation the integration branch's files do not already hold, judged by the ref's rules and shared types, is a `guardrail` regression.
+  - A ticket with no single marker is a regression too.
 - A repair ref may touch only `include/` and `symbols.json`.
 - It prints `SKIPPED` for each ticket no result could count for on this machine (see [Machine checks and exit 6](#machine-checks-and-exit-6)).
 - On the integration branch it leaves a skipped ticket's status alone and still exits 0.

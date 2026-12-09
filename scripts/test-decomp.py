@@ -536,6 +536,128 @@ def test_revalidate_header_reaches_tickets_through_a_chain(base):
     expect(r.returncode == 5 and f"REGRESSED {TID}" in r.stdout, "the ticket includes the header through another", r)
 
 
+# ---------- guardrail 5: a unit's own copy of a shared type ----------
+
+SHARED_TYPES = """#pragma once
+struct Point { int x; int y; };
+class Widget : public Base { int id; };
+union Value { int i; float f; };
+enum Color { RED, GREEN };
+enum class Mode : unsigned char { A, B };
+typedef unsigned long Handle;
+typedef struct { int w; int h; } Size;
+typedef void (__stdcall *Callback)(int, int);
+typedef int Row[4], *RowPtr;
+using Index = unsigned int;
+struct Outer { enum Inner { C }; typedef int size_type; };
+typedef struct Opaque Opaque;
+struct Later;
+"""
+
+
+def copying(base, line, **kw):
+    return Project(base, source=CLEAN + line + "\n", headers={"shared.h": SHARED_TYPES}, **kw)
+
+
+def test_shared_type_struct_copy_is_refused_with_its_line(base):
+    line = "struct Point { int x; };"
+    expect_guardrail(copying(base, line), "line 3", "Point", "shared header", line)
+
+
+def test_shared_type_copy_of_every_kind_is_refused(base):
+    lines = ["class Widget { int id; };",
+             "union Value { int i; };",
+             "enum Color { RED };",
+             "enum class Mode : int { A };",
+             "typedef unsigned int Handle;",
+             "typedef struct tagSize { int w; } Size;",
+             "typedef struct Point { int x; } PointAlias;",
+             "typedef void (*Callback)(int);",
+             "typedef int Row[8];",
+             "typedef char *Name, **RowPtr;",
+             "using Index = int;",
+             "struct Opaque { int x; };",
+             "void g(void) { struct Point { int x; } p; }"]
+    for d, line in each(base, lines):
+        expect_guardrail(copying(d, line), "shared header", line)
+
+
+def test_shared_type_use_and_forward_declaration_are_accepted(base):
+    lines = ["struct Local { struct Point at; Color tint; };",
+             "typedef Handle LocalHandle;",
+             "typedef struct Point Point;",
+             "using Widget = ::Widget;",
+             "struct Point; class Widget; union Value; enum class Mode : int;",
+             "struct Point origin = {0, 0};",
+             "struct Point *find(Handle h) { return 0; }",
+             "struct Point corner{1, 2};",
+             "int n = sizeof(struct Point);",
+             "template <class Widget> void h(Widget w) { }",
+             "struct Mine { enum Color { BLUE }; typedef int Handle; };",
+             "struct Inner { int x; }; typedef int size_type;",   # nested in the header: Outer's own names
+             "struct Later { int x; };"]                          # the header only declares it
+    expect_match(copying(base, "\n".join(lines)))
+
+
+def test_shared_type_name_in_a_comment_or_a_string_is_ignored(base):
+    text = "struct Point { int x; }; typedef int Handle;"
+    expect_match(copying(base, f'/* {text} */\n// {text}\nconst char *s = "{text}";'))
+
+
+def test_shared_type_check_builds_again_once_a_header_defines_the_name(base):
+    p = Project(base, source=CLEAN + "struct Late { int x; };\n")  # no include reaches the header below
+    expect_match(p)
+    p.write("include/late.h", "struct Late { int x; };\n")
+    expect_guardrail(p, "Late")
+
+
+def test_shared_type_copy_in_a_search_candidate_is_not_built(base):
+    p = search_project(base, headers={"shared.h": SHARED_TYPES})
+    r, out = search(p, in_function("PERM_GENERAL(struct Point { int x; };, int right_a;)"))
+    expect(out is not None and out["counts"]["guardrail"] == 1, "the copy is refused as in check", r)
+
+
+def test_revalidate_reports_a_newly_tripped_rule_as_legacy_debt(base):
+    p = copying(base, "struct Point { int x; };", status="integrated")
+    r = p.run("revalidate")
+    expect(r.returncode == 0 and "REGRESSED" not in r.stdout, "a rule switched on later is no regression", r)
+    expect(f"LEGACY {TID} on main: " in r.stdout and "struct Point { int x; };" in r.stdout,
+           "the legacy debt names the ticket and quotes the line", r)
+    expect(p.status() == "revalidated", "the match stands", r)
+
+
+def test_revalidate_with_a_tripped_rule_and_other_bytes_is_a_regression(base):
+    p = Project(base, status="integrated", source=STUCK + "struct Point { int x; };\n",
+                headers={"shared.h": SHARED_TYPES})
+    r = p.run("revalidate")
+    expect(r.returncode == 5 and f"REGRESSED {TID} on main: differ 3" in r.stdout, "bytes that differ regress", r)
+    expect("LEGACY" not in r.stdout and p.status() == "regressed", "a regression is not debt", r)
+
+
+def test_revalidate_candidate_that_switches_a_rule_on_reports_legacy_debt(base):
+    p = started_project(base, source=CLEAN + "int goto_not; void g(void) { goto end; end:; }\n")
+    p.branch("c/flags", {"decomp.json": config_with(p, banned=[r"\bgoto\b"])})
+    r = p.run("revalidate", "--candidate", "c/flags")
+    expect(r.returncode == 0 and f"LEGACY {TID} on c/flags: " in r.stdout and "contract ban" in r.stdout,
+           "turning a rule on cannot undo a match", r)
+    expect_nothing_recorded(p, r)
+
+
+def test_revalidate_repair_that_adds_a_copied_type_to_a_header_is_legacy_debt(base):
+    p = Project(base, status="matched", source=CLEAN + "struct Late { int x; };\n")
+    p.branch("r/types", {"include/late.h": "struct Late { int x; };\n"})
+    r = p.run("revalidate", "--ref", "r/types")
+    expect(r.returncode == 0 and f"LEGACY {TID} on r/types: " in r.stdout, "the shared type is added anyway", r)
+
+
+def test_revalidate_still_refuses_a_violation_the_ref_itself_writes(base):
+    p = Project(base, status="matched", source=MARK + '#include "keep.h"\nint f(void) { return 1; } /* MATCH */\n')
+    p.branch("r/asm", {"include/keep.h": "void g(void) { __asm nop }\n"})
+    r = p.run("revalidate", "--ref", "r/asm")
+    expect(r.returncode == 5 and f"REGRESSED {TID} on r/asm: guardrail" in r.stdout and "LEGACY" not in r.stdout,
+           "legacy debt covers what was there before, never what a repair adds", r)
+
+
 # ---------- target editions ----------
 
 def sub(base, name):

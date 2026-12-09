@@ -19,6 +19,7 @@ import atexit
 import codecs
 import collections
 import contextlib
+import functools
 import hashlib
 import heapq
 import itertools
@@ -76,6 +77,17 @@ POINTER_TYPE = re.compile(
 POINTER_CAST_CPP = re.compile(r"\b(?:reinterpret|static)_cast\s*<[^<>()]*\*\s*" + QUALIFIERS + r">\s*$")
 _ATOM = r"(?:(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|sizeof\s*\([^()]*\))"
 CONSTANT_TERM = re.compile(r"[\s(+-]*" + _ATOM + r"(?:[\s)]*(?:\*|<<)[\s(]*" + _ATOM + r")*[\s)]*")
+# What type_definitions reads, in lexed code with directives and layout attributes blanked.
+PREPROCESSOR = re.compile(r"^[ \t]*#(?:[^\n]*\\[ \t]*\n)*[^\n]*", re.M)
+TYPE_ATTRIBUTE = re.compile(
+    r"\b(?:__attribute__|__attribute|__declspec|_declspec|alignas|_Alignas)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+    r"|\[\[[^\[\]]*\]\]")
+TAG_DEFINITION = re.compile(r"\b(?P<key>struct|class|union|enum(?:\s+(?:class|struct))?)\s+(?P<name>[A-Za-z_]\w*)"
+                            r"(?:\s+final)?\s*(?::(?!:)(?:::|[^;:{}()=])*)?\{")
+UNNAMED_BODY = re.compile(r"\b(?P<key>struct|class|union)\s*\{")
+POINTER_DECLARATOR = re.compile(r"\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&^][*&^\s]*(?:(?:const|volatile)\s+)*([A-Za-z_]\w*)")
+SELF_TYPEDEF = re.compile(r"\s*(?:(?:const|volatile)\s+)*(?:struct|class|union|enum)\s+([A-Za-z_]\w*)\s+\1\s*")
+USING_ALIAS = re.compile(r"\busing\s+(?P<name>[A-Za-z_]\w*)\s*=(?P<of>[^;]*);")
 INCLUDE = re.compile(r"[ \t\f\v]*#[ \t]*(include_next|include|import)\b[ \t]*(.*)")
 INCLUDE_NAME = re.compile(r'"([^"\n]+)"|<([^>\n]+)>')
 KEY = re.compile(r"[0-9A-Za-z_.]+")  # a function's key: the part of its ticket id after the unit
@@ -1072,12 +1084,102 @@ def pointer_arithmetic(code, byte_type):
     return found
 
 
-def scan(text, headers=()):
+@functools.lru_cache(maxsize=4096)  # a revalidate reads the same headers per ticket
+def type_definitions(text, handles=False):
+    """Each type a source text defines under a plain name: [(name, line number)].
+
+    A struct, class, union or enum with a body, a typedef, and a `using` alias. A use, a forward
+    declaration, and a name given back to its own type (`typedef struct S S;`) define nothing. A type
+    nested in a class, struct or union body belongs to that type, so its name is not listed.
+    With handles, `typedef struct S S;` counts: in a shared header it makes S the header's name.
+    """
+    code = lexed(text.replace("\r\n", "\n").replace("\r", "\n"))[0]
+
+    def blank(m):
+        return re.sub(r"[^\n]", " ", m.group())
+
+    code = TYPE_ATTRIBUTE.sub(blank, PREPROCESSOR.sub(blank, code))
+    tags = list(TAG_DEFINITION.finditer(code))
+    bodies = {m.end() - 1 for m in tags + list(UNNAMED_BODY.finditer(code)) if m.group("key") != "enum"}
+    found = [(m.group("name"), m.start()) for m in tags]
+    for m in re.finditer(r"\btypedef\b", code):
+        depth, parts, start = 0, [], m.end()
+        for i in range(m.end(), len(code)):
+            c = code[i]
+            if c in "([{<":
+                depth += 1
+            elif c in ")]}>":
+                depth -= 1
+            elif depth == 0 and c in ",;":
+                parts.append((start, i))
+                start = i + 1
+                if c == ";":
+                    break
+        if parts and (handles or not SELF_TYPEDEF.fullmatch(code, m.end(), parts[-1][1])):
+            for a, b in parts:
+                name = declared_name(code[a:b])
+                if name:
+                    found.append((name[0], a + name[1]))
+    for m in USING_ALIAS.finditer(code):
+        name = m.group("name")
+        if not re.fullmatch(r"\s*(?:(?:struct|class|union|enum)\s+)?(?:\w*\s*::\s*)*" + name + r"\s*", m.group("of")):
+            found.append((name, m.start("name")))
+    inside, depth, at = [], 0, 0  # inside: the brace depth of each class body that is open
+    nested = {}
+    for i in sorted({p for _, p in found}):
+        for k in range(at, i):
+            if code[k] == "{":
+                depth += 1
+                if k in bodies:
+                    inside.append(depth)
+            elif code[k] == "}":
+                if inside and inside[-1] == depth:
+                    inside.pop()
+                depth -= 1
+        at, nested[i] = i, bool(inside)
+    return sorted({(name, code.count("\n", 0, p) + 1) for name, p in found if not nested[p]}, key=lambda d: d[1])
+
+
+def declared_name(declarator):
+    """The name one typedef declarator gives, and where it stands in it: (name, offset), or None."""
+    flat = declarator
+    while "{" in flat:  # a body's members are not what the typedef names
+        shorter = re.sub(r"\{[^{}]*\}", lambda m: " " * len(m.group()), flat)
+        if shorter == flat:
+            return None
+        flat = shorter
+    m = POINTER_DECLARATOR.search(flat)
+    if m:
+        return m.group(1), m.start(1)
+    flat = flat.rstrip()
+    while flat.endswith((")", "]")):  # an array's size, or a function type's parameters
+        close, depth = flat[-1], 0
+        for i in range(len(flat) - 1, -1, -1):
+            depth += (flat[i] == close) - (flat[i] == ("(" if close == ")" else "["))
+            if depth == 0:
+                break
+        flat = flat[:i].rstrip()
+    m = re.search(r"[A-Za-z_]\w*$", flat)
+    return (m.group(), m.start()) if m else None
+
+
+def shared_types(tree):
+    """The names of the types the shared headers (every file under include/) define."""
+    names = set()
+    for f in (Path(tree) / "include").rglob("*"):
+        if f.is_file():
+            text = f.read_text(encoding="utf-8", errors="replace")
+            names.update(n for n, _ in type_definitions(text, handles=True))
+    return names
+
+
+def scan(text, headers=(), shared=()):
     """Guardrail scan of one source file. Returns (refusals, debt).
 
     A refusal is a line of text and fails the attempt. Debt is accepted and only listed, as
     {"kind", "line", "text"}. headers are the texts of the project files the source includes, read for the
-    names they give the byte types.
+    names they give the byte types. shared are the type names the shared headers define: the source of a
+    unit may not define one again.
 
     Comments and literals are set aside first, so neither can hide code nor be mistaken for it.
     Forms that hide a directive or a keyword from a line scan are refused, never interpreted.
@@ -1135,6 +1237,11 @@ def scan(text, headers=()):
                 refuse("fakematch comment while the fakematch rule is forbidden")
             else:
                 debt.append({"kind": "steering", "line": n, "text": line.strip()})
+    if shared:
+        for name, n in type_definitions(text):
+            if name in shared:
+                bad.append(f"line {n}: defines {name}, which a shared header defines (guardrail 5: remove the "
+                           f"copy, and report a reference gap if the shared one does not fit): {lines[n - 1].strip()}")
     names = byte_types([code_text] + [lexed(h)[0] for h in headers])
     reached = {code_text.count("\n", 0, at) + 1 for at in pointer_arithmetic(code_text, names)}
     debt += [{"kind": "pointer-arithmetic", "line": n, "text": lines[n - 1].strip()} for n in reached]
@@ -1207,26 +1314,57 @@ def marker_count(text, tid):
     return len(re.findall(r"(?://|/\*)[ \t]*@decomp " + re.escape(tid) + r"(?![\w.-])", text))
 
 
-def build_and_diff(environment, t, compiler, tree, report, debt=None):
+def refusals(tree, source, shared):
+    """What the guardrails refuse in the unit at source in tree, and its source's debt: (refusals, debt).
+
+    shared are the type names the shared headers define (see shared_types).
+    """
+    text = (Path(tree) / source).read_text(encoding="utf-8", errors="replace")
+    headers, outside = included(tree, source)
+    texts = {rel: (Path(tree) / rel).read_text(encoding="utf-8", errors="replace") for rel in headers}
+    bad, owed = scan(text, texts.values(), shared)
+    bad += outside
+    for rel in headers:  # project headers obey the same guardrails, however deep the include chain
+        bad += [f"{rel}: {v}" for v in scan(texts[rel])[0]]
+    return bad, owed
+
+
+def added_refusals(bad, before, source, shared):
+    """Those of bad that the unit in the tree `before` does not already trip, line numbers aside."""
+    def bare(v):
+        return re.sub(r"(^|: )line \d+: ", r"\1", v, count=1)
+
+    held = collections.Counter()
+    if (Path(before) / source).is_file():
+        held.update(bare(v) for v in refusals(before, source, shared)[0])
+    new = []
+    for v in bad:
+        if held[bare(v)]:
+            held[bare(v)] -= 1
+        else:
+            new.append(v)
+    return new
+
+
+def build_and_diff(environment, t, compiler, tree, report, debt=None, failing=None):
     """Build t's unit in tree with compiler (from compiler_for) and compare. Returns (result, differ_bytes, log).
 
     A list given as debt is filled with the debt of the unit's source (see scan), whatever the result.
+    A function given as failing takes the refusals and returns those that still fail: only `revalidate`
+    gives one, to build a match made before a rule was on.
     """
     src = Path(tree) / t["source"]
     if not src.exists():
         return "build-fail", None, f"missing {t['source']}"
     text = src.read_text(encoding="utf-8", errors="replace")
-    headers, outside = included(tree, t["source"])
-    texts = {rel: (Path(tree) / rel).read_text(encoding="utf-8", errors="replace") for rel in headers}
-    bad, owed = scan(text, texts.values())
+    bad, owed = refusals(tree, t["source"], shared_types(tree))
     if debt is not None:
         debt += owed
     marks = marker_count(text, t["id"])
     if marks != 1:
         return "guardrail", None, f"expected one '@decomp {t['id']}' marker comment, found {marks}"
-    bad += outside
-    for rel in headers:  # project headers obey the same guardrails, however deep the include chain
-        bad += [f"{rel}: {v}" for v in scan(texts[rel])[0]]
+    if bad and failing:
+        bad = failing(bad)
     if bad:
         return "guardrail", None, "\n".join(bad)
     with temp_folder("obj") as objdir:
@@ -1861,12 +1999,15 @@ def input_fingerprint(t, compiler, tree):
     """
     tree = Path(tree)
     files = [t["source"], SYMBOLS, t["expected"]]
+    copied = []  # shared type names the source defines: a header it does not include can give it one
     if (tree / t["source"]).is_file():
         files += included(tree, t["source"])[0]
+        text = (tree / t["source"]).read_text(encoding="utf-8", errors="replace")
+        copied = sorted({n for n, _ in type_definitions(text)} & shared_types(tree))
     files += sorted(p.relative_to(tree).as_posix() for p in (tree / "tools").rglob("*")
                     if p.is_file() and "__pycache__" not in p.parts)
     inputs = {"compiler": compiler, "contract": CFG, "address": t["address"],
-              "environment": environment_stamp(toolchain()),
+              "copied": copied, "environment": environment_stamp(toolchain()),
               "files": [[f, file_sha(tree / f) if (tree / f).is_file() else None] for f in files]}
     return sha(json.dumps(inputs, sort_keys=True).encode())
 
@@ -2120,7 +2261,9 @@ def cmd_revalidate(a):
     for i in gone:
         print(f"REGRESSED {i} on {ref}: the candidate holds no such ticket")
     # One report path for the whole run: nothing reads a report after its ticket is judged.
-    with (contextlib.nullcontext(str(ROOT)) if judging else Worktree(ref)) as tree, temp_folder("rep") as reports:
+    with (contextlib.nullcontext(str(ROOT)) if judging else Worktree(ref)) as tree, temp_folder("rep") as reports, \
+            contextlib.ExitStack() as opened:
+        before = []  # the integration branch's tree, checked out once a ref trips a rule
         report = str(Path(reports) / "diff.txt")
         if a.header:
             name = Path(a.header).name.casefold()  # every ticket that reaches the header, through any chain
@@ -2137,8 +2280,23 @@ def cmd_revalidate(a):
             measured += 1
             with contextlib.suppress(OSError):
                 os.unlink(report)
-            result, n, _ = build_and_diff(environment, t, built_with[t["unit"]], tree, report)
+            legacy = []
+
+            def failing(bad):
+                """A rule the match already trips is legacy debt. What a ref itself writes still fails."""
+                new = []
+                if not on_integ:
+                    if not before:
+                        before.append(opened.enter_context(Worktree(CFG["integration_branch"])))
+                    new = added_refusals(bad, before[0], t["source"], shared_types(tree))
+                if not new:
+                    legacy.extend(bad)
+                return new
+
+            result, n, _ = build_and_diff(environment, t, built_with[t["unit"]], tree, report, failing=failing)
             ok = result == "bytes-match"
+            for line in legacy if ok else []:
+                print(f"LEGACY {t['id']} on {ref}: {line}")
             if not ok:
                 bad += 1
                 print(f"REGRESSED {t['id']} on {ref}: {result} {n}")
@@ -3403,6 +3561,7 @@ class Worker:
         self.objdir = Path(folder) / "obj"
         self.report = Path(folder) / "diff.txt"
         self.objdir.mkdir(parents=True)
+        self.shared = shared_types(tree)
         for rel in beside(tree, t["source"], template_text):
             dest = Path(folder) / "unit" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -3414,7 +3573,7 @@ class Worker:
         marks = marker_count(text, self.t["id"])
         if marks != 1:
             return Score("guardrail", None, f"expected one '@decomp {self.t['id']}' marker comment, found {marks}")
-        bad = scan(text)[0]
+        bad = scan(text, shared=self.shared)[0]
         if bad:
             return Score("guardrail", None, "\n".join(bad))
         return None
@@ -5135,6 +5294,7 @@ def search_context(t, compiler, tree, text):
     for rel in [t["expected"], SYMBOLS] + beside(tree, t["source"], text):
         f = Path(tree) / rel
         put(rel, file_sha(f) if f.is_file() else "")
+    put(*sorted({n for n, _ in type_definitions(text)} & shared_types(tree)))  # a copy the scan now refuses
     tools = Path(tree) / "tools"
     for f in sorted(tools.rglob("*")) if tools.is_dir() else []:
         if f.is_file() and "__pycache__" not in f.parts and f.stat().st_size <= 1 << 20:
