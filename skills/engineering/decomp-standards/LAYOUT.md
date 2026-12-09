@@ -54,7 +54,8 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - An absent key, an empty list, and `"None"` are the same: nothing is built under any alternate.
 - Every command stops, naming the entry, when one has no usable name, neither flags nor a compiler, or no evidence. Only the start of `revalidate --candidate` goes on, as for a pattern list.
 - A compiler that only an alternate names is needed only to build under that alternate.
-- No unit is built or matched under an alternate. `check`, `verify`, and `search` use the contract's flags.
+- No unit is matched under an alternate. `verify` and `search` build with the contract's flags only.
+- `check` judges the contract's build. On a difference that looks like flags it also builds under each alternate, which can end in a [flag claim](#flag-claim), never in a match.
 
 ### toolchain.json
 
@@ -75,6 +76,10 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - `perf.jsonl`: the [performance log](#performance-log).
 - `check/<ticket id>/diff.txt`: the diff report of the ticket's last `check`.
 - `check/<ticket id>/port.txt`: the diff report of the ticket's last [`port`](#port) that built.
+- `check/<ticket id>/alternates.json`: what the ticket's last trial of the alternates found, and the input fingerprint it ran on. See [flag claim](#flag-claim).
+- `claim/<ticket id>/`: the checkpoint of the ticket's last [flag claim](#flag-claim).
+  - `<source file name>`: the source that matched under the alternate.
+  - `claim.json`: `ticket`, `unit`, `alternate`, `matched` (every alternate it matched under), `source`, `source_sha256`, `unix`.
 - `search/<ticket id>/`: the ticket's last template round.
   - It holds the round's template.
   - It holds each candidate's score.
@@ -417,7 +422,8 @@ Commands with detail link to their section below the table.
 
 - `claim` and `release` take or give back a ticket.
 - `release` also ends the ticket's [background search](#background-search) and drops what it found.
-- `release` also removes the ticket's `check` and `port` reports and its winning sources.
+- `release` also removes the ticket's `check` and `port` reports, what its last trial of the alternates found, and its winning sources.
+- `release` keeps the checkpoint of a [flag claim](#flag-claim).
 
 ### check
 
@@ -425,6 +431,7 @@ Commands with detail link to their section below the table.
 - It records nothing in the ledger.
 - It appends one record to the [check trail](#check-trail), unless it is [unchanged](#unchanged-check).
 - `--force` builds even when the check would be unchanged.
+- `--alternates` asks for the alternates to be tried on a difference. See [flag claim](#flag-claim).
 - `--category` is the writer's reading of the first difference, one of the mismatch categories.
 - Any other category is refused before anything runs.
 - It prints one JSON line with these fields:
@@ -434,6 +441,7 @@ Commands with detail link to their section below the table.
   - `search_open`: whether [the gate](#the-gate) is open for this ticket
   - `search_reason`
   - `debt`: the [debt](GUARDRAILS.md#debt) in the unit's source, a list of `{"kind", "line", "text"}` by line number, empty when there is none
+  - `alternates_tried`, `alternates_skipped`, and `flag_claim`, only when the alternates were tried on these inputs. See [flag claim](#flag-claim).
 - `debt` covers the whole unit file and no header. It changes neither `result` nor the exit status.
 - A unit source that defines a type whose name a file under `include/` defines is refused with `guardrail` ([guardrail 5](GUARDRAILS.md)), whether or not the source includes that file.
 - The contract's [pattern lists](#pattern-lists) add two refusals, in the unit's source and in every project header it includes ([guardrails 9 and 10](GUARDRAILS.md)), and the `placeholder-name` debt of the unit's source.
@@ -448,14 +456,14 @@ A `check` whose inputs are those of the earlier one builds nothing.
   - the unit's source text, and every project header it includes, directly or through another header
   - the shared type names the source defines again, so a header it does not include counts too
   - the symbol map, the ticket's expected file and address
-  - the unit's compiler, and the commands and rules in `decomp.json`
+  - the unit's compiler, and the commands and rules in `decomp.json`, its `alternates` among them: a change to the alternates builds again
   - every file under `tools/`, so a changed adapter script builds
   - the machine's environment stamp (`toolchain.json`, the target, and the tools' files)
 - The category is not part of it.
 - The check is unchanged when all of these hold:
   - the fingerprint equals that of the ticket's latest `check` record on this machine
   - the diff report on disk is the one that check left
-- It then runs no adapter for the build or the diff, and adds nothing to the check trail.
+- It then runs no adapter for the contract's build or its diff, and adds nothing to the check trail.
 - It prints the earlier `result`, `differ_bytes`, `report` and `debt`, with the same exit status.
 - Every result is replayed this way, `guardrail` and `build-fail` included.
 - A replayed `guardrail` or `build-fail` prints that check's stored message again, after the JSON line.
@@ -463,6 +471,31 @@ A `check` whose inputs are those of the earlier one builds nothing.
 - It adds `unchanged: true`, and a `note` telling the writer to make a change or stop.
 - A `--category` that differs from the earlier check's updates nothing, and the `note` says it was not updated.
 - A category is the reading of a difference, so it stays with the attempt that produced the difference.
+- It replays what the earlier trial of the alternates found, the `flag_claim` and its line included, and builds nothing.
+- When the alternates were not yet tried on these inputs and the writer now asks for them, it builds once under each. The `note` says so, and it is still no attempt.
+
+#### Flag claim
+
+A flag claim is evidence that a unit's flags are wrong: the writer's source equals the original in every byte under one of the contract's [alternate flag sets](#alternate-flag-sets). It is never a match.
+
+- `check` tries the alternates only when its result is `differ`, and only when one of these holds:
+  - the writer passed `--category optimization`
+  - the ticket's last 3 attempts show no fall in `differ_bytes`, by the rule that opens [the gate](#the-gate)
+  - the writer passed `--alternates`
+- A `bytes-match`, a `build-fail`, and a `guardrail` try none. A contract with no alternates tries none, and `check` is as it was.
+- A trial is one build and one comparison per alternate, in the contract's order, of the source as the worktree holds it.
+  - An alternate's compiler is the one its entry names, else the unit's.
+  - An alternate whose compiler is not usable on this machine is skipped and named in `alternates_skipped`. The check goes on.
+  - A build that fails under an alternate is no match under it.
+  - The diff reports of these builds are thrown away: the ticket's report stays that of the contract's build.
+- The alternates are tried once per [input fingerprint](#unchanged-check). `--force` tries them again, after the contract's build.
+- `alternates_tried` lists the alternates that were built.
+- `flag_claim` is the name of the first alternate, in the contract's order, whose build equals the original in every byte. It is absent when none does.
+- With a claim, `result` stays `differ`, and `differ_bytes` and the report stay those of the contract's build. The trail record is that of any differing check.
+- After the JSON line, a claim prints one line telling the writer to stop, commit, and report `local: differ`, category `optimization`, with the alternate's name.
+- The tool keeps the claim's checkpoint in `.decomp/claim/<ticket id>/`: the source that matched, and `claim.json` with its hash. A later claim of the ticket replaces it. A check without a claim leaves it.
+- A claim never opens template search: see [the gate](#the-gate). `search` never builds under an alternate.
+- Nothing is recorded in the ledger, and no status changes.
 
 ### search
 
@@ -1262,10 +1295,11 @@ The first rule below that applies decides:
 1. Closed when `template_search` is false in `decomp.json`.
 2. Closed for a TINY ticket.
 3. Closed before the ticket's first `check` on this machine, and when the latest `check` matched.
-4. Closed when the latest trail record's category is `reference-gap`, `data-layout`, `calling-convention`, `optimization`, `unit-order`, or `build-fail`: these need a stop or a report, which no template fixes.
-5. Open when that category is `register-allocation`, `statement-order`, or `expression-shape`.
-6. Open after 3 attempts with no fall in `differ_bytes`: none of the ticket's last 3 trail records is lower than the first of them, and the latest holds a count.
-7. Closed otherwise.
+4. Closed when the ticket's latest `check` made a [flag claim](#flag-claim): its source matches under an alternate, which no template fixes.
+5. Closed when the latest trail record's category is `reference-gap`, `data-layout`, `calling-convention`, `optimization`, `unit-order`, or `build-fail`: these need a stop or a report, which no template fixes.
+6. Open when that category is `register-allocation`, `statement-order`, or `expression-shape`.
+7. Open after 3 attempts with no fall in `differ_bytes`: none of the ticket's last 3 trail records is lower than the first of them, and the latest holds a count.
+8. Closed otherwise.
 
 ## Change flow
 
@@ -1319,6 +1353,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
   - Empty: build with the contract's flags, as without the placeholder.
   - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
+  - Only `alternates` and the trial of a [flag claim](#flag-claim) pass a name.
   - Under a name, `{compiler}` is the set's compiler where it names one.
   - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.

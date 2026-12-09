@@ -43,9 +43,12 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 - **`build-fail`**: fix your own source. If the error is a missing or wrong shared declaration, that is a `gap`: stop.
 - **`guardrail`**: the scan quotes the line and names the rule. Rewrite it within the guardrails: a trigraph, a line continuation, a `%:` digraph, or token pasting is refused whatever it spells, so write the plain form. An attribute outside the contract's allowlist is refused too: if the evidence shows the original used it, that is a `gap` for the contract, not yours to add.
 - **`differ`**: open the diff report and find the **first** differing instruction. Read [MISMATCH.md](MISMATCH.md) for its category, write two or three ranked hypotheses (each with the change it predicts will remove the difference), then make **one** change per iteration. Progress is a falling `differ_bytes`; a change that does not lower it is reverted, unless it moves the first difference later. When the JSON says `search_open` is true, take the template step instead of a single change.
+- **`differ` with `flag_claim`**: your source equals the original in every byte under the contract's alternate flag set that `flag_claim` names, so the unit's flags are in doubt, not your source. It is no match. **Stop**: make no further change and no template round, commit the source, and report `local: differ <n>B`, `category: optimization`, with the alternate's name in `note`.
 - **`bytes-match`**: done.
 
 A result marked `unchanged: true` is the earlier one printed again, because nothing that decides it changed. It is not an attempt: make a change or stop.
+
+Where the contract lists alternates, the tool builds your source once under each when a difference looks like flags: when you pass `--category optimization`, when your last three attempts show no fall in `differ_bytes`, or when you pass `--alternates`. Pass `optimization` as soon as you read a difference no source change reaches, even on unchanged source: the alternates are then built though the contract's build is not repeated. `alternates_tried` without `flag_claim` means none matched, so the flags are not shown wrong: for `optimization`, record it and stop. Never name, try, or write toward a flag yourself: the flag claim is the one way you raise the flags.
 
 The JSON's `debt` lists the shortcuts the unit's source holds, each with its line. Debt does not block a match. While you hold the function, remove its debt where the evidence allows, keeping `bytes-match`: write a `pointer-arithmetic` line as a member access when the headers have the field. A field the headers lack is a reference gap: name it in `gap`, and do not declare it locally. Replace a `placeholder-name` only with a name the shared headers or the symbol map already give: never invent one.
 
@@ -74,7 +77,7 @@ ticket: <id>
 local: bytes-match | differ <n>B | build-fail | gap
 category: <one mismatch category, or none>
 attempt: <single | template>
-note: <what you tried and what it showed, under 15 words>
+note: <what you tried and what it showed, under 15 words; on a flag claim, `flag claim: <alternate>`>
 lesson: <instruction pattern> => <source idiom>, or none
 gap: <declaration, evidence address and instruction>, or none
 ```
