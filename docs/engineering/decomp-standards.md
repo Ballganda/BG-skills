@@ -17,7 +17,7 @@ The leading word is **byte-for-byte**: the original binary is the authority, the
 | Part | What it settles |
 | --- | --- |
 | The goal | Source that the contract's compiler and flags turn into the original's bytes, for every in-scope function |
-| [Guardrails](../../skills/engineering/decomp-standards/GUARDRAILS.md) | Eight rules no contract loosens, plus the auditor's checklist |
+| [Guardrails](../../skills/engineering/decomp-standards/GUARDRAILS.md) | Ten rules no contract loosens (the last two take their name lists from the contract), plus the auditor's checklist |
 | Size tiers | TINY (25 B or less), SMALL (to 256 B), MEDIUM (to 511 B), LARGE (512 B or more); the contract maps each to a model and an attempt budget |
 | Mismatch categories | One tag per failed attempt, for the category that best explains the first differing instruction |
 | Commits | Every commit a decomp skill makes ends with the harness's attribution lines. This covers the coordinator's ledger commits, writers' source commits, and `decomp-reference`'s repair commits. |
@@ -33,8 +33,10 @@ The guardrails, in short:
 - Only the project tool records a match.
 - Any construct written only to steer the compiler is declared with a `fakematch:` comment, within the contract's rule.
 - Scope, compiler and flags change only through `/decomp-setup`, recorded in an ADR.
+- No identifier matching the contract's leftover patterns: a name a decompiler or other tool invented.
+- No comment matching the contract's comment-ban patterns: tool, model and decompiler names.
 
-Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, or a field reached by pointer arithmetic. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
+Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, a field reached by pointer arithmetic, or a name matching the contract's placeholder patterns, such as one made from an address. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
 
 A rule switched on after a function matched cannot undo the match. `revalidate` reports what that function trips as `legacy` debt while its bytes still match, and `check` and `verify` still refuse it.
 

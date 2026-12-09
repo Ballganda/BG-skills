@@ -32,6 +32,17 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - It holds the default compiler and each unit that names its own.
 - It holds `link_milestone` (see [report](#report)).
 - It holds `link_unavailable` when the target cannot be linked whole.
+- It may hold the three [pattern lists](#pattern-lists).
+
+#### Pattern lists
+
+- Three optional keys, mirroring the contract's Matching section. The tool has no entry of its own for any of them.
+  - `leftover_patterns`: a whole identifier in code that matches is refused ([guardrail 9](GUARDRAILS.md)). Comments, strings and `#include` lines are not read.
+  - `comment_ban_patterns`: a regex found in a line's comment text refuses the line ([guardrail 10](GUARDRAILS.md)). Code and strings are not read, nor is the `@decomp <id>` marker.
+  - `placeholder_patterns`: a whole identifier in code that matches is `placeholder-name` [debt](GUARDRAILS.md#debt), one entry per line.
+- Each is a list of `{"pattern": "<regex>", "reason": "<why>"}`.
+- A list that is absent or empty switches its rule off.
+- Every command stops, naming the list and the entry, when a value is not a list, or an entry has no valid regex or no reason. Only the start of `revalidate --candidate` goes on, so that a candidate can repair a bad entry: the candidate's own copy still stops on one.
 
 ### toolchain.json
 
@@ -225,7 +236,7 @@ Commands with detail link to their section below the table.
 - It is for the skill upgrade.
 - It reads `DECOMP.md` and prints the `decomp.json` keys its lines give, as one JSON line (`template_search`, `fakematch`).
 - An old "Permuter:" line is read as the "Template search:" line.
-- After the JSON it lists each optional key on stderr (`reference`). No contract line gives one, so it is never part of the JSON.
+- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`). No contract line is read for one, so it is never part of the JSON.
 - Markdown emphasis on a bullet's name or value (bold, italic, backticks) is ignored.
 - It stops when a line is missing or unclear.
 
@@ -400,6 +411,7 @@ Commands with detail link to their section below the table.
   - `debt`: the [debt](GUARDRAILS.md#debt) in the unit's source, a list of `{"kind", "line", "text"}` by line number, empty when there is none
 - `debt` covers the whole unit file and no header. It changes neither `result` nor the exit status.
 - A unit source that defines a type whose name a file under `include/` defines is refused with `guardrail` ([guardrail 5](GUARDRAILS.md)), whether or not the source includes that file.
+- The contract's [pattern lists](#pattern-lists) add two refusals, in the unit's source and in every project header it includes ([guardrails 9 and 10](GUARDRAILS.md)), and the `placeholder-name` debt of the unit's source.
 - The report path is one per ticket: each `check` of the ticket that builds replaces the report.
 - The file exists after every `check`, and is empty when the diff did not run (a guardrail refusal, a build failure).
 

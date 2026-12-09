@@ -47,7 +47,7 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 
 A result marked `unchanged: true` is the earlier one printed again, because nothing that decides it changed. It is not an attempt: make a change or stop.
 
-The JSON's `debt` lists the shortcuts the unit's source holds, each with its line. Debt does not block a match. While you hold the function, remove its debt where the evidence allows, keeping `bytes-match`: write a `pointer-arithmetic` line as a member access when the headers have the field. A field the headers lack is a reference gap: name it in `gap`, and do not declare it locally.
+The JSON's `debt` lists the shortcuts the unit's source holds, each with its line. Debt does not block a match. While you hold the function, remove its debt where the evidence allows, keeping `bytes-match`: write a `pointer-arithmetic` line as a member access when the headers have the field. A field the headers lack is a reference gap: name it in `gap`, and do not declare it locally. Replace a `placeholder-name` only with a name the shared headers or the symbol map already give: never invent one.
 
 ### Template step
 
