@@ -63,6 +63,10 @@ Read the `state:` line the run relays from the tool's report. The coordinator ne
 
 A run limited to a few tickets ends with `more`, never with something that looks like `finished`.
 
+**How much has porting saved?**
+
+Run the tool's `report` and read its `twins:` line. It counts the twin groups, the open functions that already have a matched twin, and the matches made by port, which no model wrote. A port counts only once its match has passed the audit.
+
 **A writer said it matched, but the ticket wasn't merged.**
 
 The writer's local result doesn't count. The tool's clean build decides the bytes, then the auditor checks the guardrails, and a ticket merges only after both. Where the writer and `verify` disagree, the note says so. When that happens twice in a project, the run tells you, because the writer's environment and the clean build have drifted apart.

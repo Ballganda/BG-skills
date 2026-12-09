@@ -1554,8 +1554,7 @@ def next_twins(tickets):
     """
     if not (ROOT / "inventory.json").is_file():
         return {}, {}
-    lacking = next((f["id"] for f in read_inventory()["functions"]
-                    if f["scope"] == "in" and not (ROOT / expected_path(f)).is_file()), None)
+    lacking = lacking_expected()
     if lacking:
         print(f"next: no twin order, since {lacking} has no expected bytes", file=sys.stderr)
         return {}, {}
@@ -1806,6 +1805,12 @@ def twin_index_path():
     return checkout_dir() / "twins.json"
 
 
+def lacking_expected():
+    """The id of the first in-scope function with no expected bytes, so no twin index can be built, or None."""
+    return next((f["id"] for f in read_inventory()["functions"]
+                 if f["scope"] == "in" and not (ROOT / expected_path(f)).is_file()), None)
+
+
 def twin_index():
     """Every in-scope function by id, in address order: its size, masked hash, references and masked bytes.
 
@@ -1875,9 +1880,36 @@ def cmd_twins(a):
         print(f"{index[g[0]]['size']}B {len(g)} members {matched} matched: {' '.join(g)}")
 
 
+def twin_line(tickets, attempts):
+    """The `twins:` line of `report`, or None where the twins cannot be counted, which stderr then explains.
+
+    A report never fails over its twins: building the index may stop on the machine or the reference adapter.
+    An open function is one that is not matched. A match is by port when the ticket's latest byte match, the one
+    that was audited, was verified under the model `twin-port`.
+    """
+    lacking = lacking_expected()
+    if lacking:
+        print(f"report: no twin count, since {lacking} has no expected bytes", file=sys.stderr)
+        return None
+    try:
+        groups = twin_groups(twin_index())
+    except SystemExit:  # the message is on stderr already
+        print("report: no twin count, since the twin index could not be built", file=sys.stderr)
+        return None
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    matched = {t["id"] for t in tickets if t["status"] in MATCHED}
+    unmatched = {t["id"] for t in tickets} - matched
+    waiting = sum(len(unmatched.intersection(g)) for g in groups if matched.intersection(g))
+    verified_by = {r["ticket"]: r["model"] for r in attempts if r["result"] == "bytes-match"}
+    ported = sum(verified_by.get(tid) == PORT_MODEL for tid in matched)
+    return f"twins:     {len(groups)} groups, {waiting} open with a matched twin, {ported} matched by port"
+
+
 # ---------- port ----------
 
 PORTS = "ports.jsonl"  # the ledger of ports tried: one record per pair of ticket and donor source
+PORT_MODEL = "twin-port"  # the model `verify` records for a ported source
 PORTABLE = READY + ("claimed",)  # statuses of a ticket a port may be tried for
 IDENTIFIER = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
@@ -2876,6 +2908,9 @@ def cmd_report(a):
     print("excluded:  " + (", ".join(f"{k} {v}" for k, v in sorted(excl.items())) or "none"))
     print(f"state:     {project_state(ts)}")
     print(f"milestone: {milestone_line(ts)}")
+    twins = twin_line(ts, atts)
+    if twins:
+        print(twins)
     by_model = {}
     for m in matches:
         c = by_model.setdefault(m["model"], [0, 0])
