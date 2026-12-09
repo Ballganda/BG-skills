@@ -46,6 +46,10 @@ Each heading carries one tag. `[needs IDENTIFY]` means its answers depend on the
 - Symbol map: what `inventory` seeds it with for this format, and the relocation types the `diff` adapter resolves.
 - Marker comment form: `// @decomp <id>`, or `/* @decomp <id> */` where the language has no line comment.
 - Fakematch rule: `forbidden`, or `allowed with a fakematch: comment` (ADR).
+- Leftover patterns (`leftover_patterns` in `decomp.json`, optional): the identifiers this project's decompiler and tools invent. A regex must match a whole identifier. A match in code is refused.
+- Comment-ban patterns (`comment_ban_patterns`, optional): tool, model and decompiler names. A regex is searched in each line's comment text. A match is refused.
+- Placeholder patterns (`placeholder_patterns`, optional): names that stand in for a real one, such as a name made from an address. A regex must match a whole identifier. A match is `placeholder-name` debt, never a refusal.
+- Each of the three is a list of `{"pattern": "<regex>", "reason": "<why>"}`, mirrored as written. The entries come from the tools this project used, and the user decides each one. A list left out switches its rule off.
 - Template search: allowed or not. Allowed covers natural choices, plus steering only where the fakematch rule allows it. `decomp.json`'s `template_search` (true or false) and `fakematch` (`forbidden` or `allowed`) mirror this line and the fakematch line, so the tool can enforce them.
 
 ## Models [independent]

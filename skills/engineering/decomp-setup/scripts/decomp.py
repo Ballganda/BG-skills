@@ -68,6 +68,10 @@ PLACEMENT = re.compile(r"(?<![A-Za-z0-9])_*(section|allocate|code_seg|init_seg)_
 CHAR_LITERAL = re.compile(r"'(?:\\[^\n]|[^'\\\n]){1,4}'")
 RAW_STRING = re.compile(r'R"([^()\\\s]{0,16})\(')
 FAKEMATCH = re.compile(r"\bfakematch:")
+IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
+MARKER = re.compile(r"@decomp [\w.-]+")  # the ticket's marker: no comment ban reads it
+# The contract's lists of regexes. Their entries are the user's: this tool holds none.
+PATTERN_KEYS = ("leftover_patterns", "comment_ban_patterns", "placeholder_patterns")
 # The language's own byte types; scan adds each name a typedef or `using` in the project gives one of them.
 BYTE_TYPES = (r"(?:(?:un)?signed\s+)?char", r"(?:std\s*::\s*)?u?int8_t", r"std\s*::\s*byte")
 QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
@@ -641,7 +645,35 @@ def reads_as_allowed(value):
 
 OPTIONAL_KEYS = {  # decomp.json keys a project may leave out, and then behaves as it did before the key
     "reference": "the reference adapter's command; no contract line gives it, so it is the user's decision",
+    "leftover_patterns": "identifiers to refuse; the user decides each entry",
+    "comment_ban_patterns": "comments to refuse; the user decides each entry",
+    "placeholder_patterns": "names counted as debt; the user decides each entry",
 }
+
+
+def pattern_list(key):
+    """The contract list `key` as [(compiled regex, reason)], empty when decomp.json has none.
+
+    Stops, naming the list and the entry, on an entry that is not a valid regex with a reason.
+    """
+    entries = CFG.get(key, [])
+    if not isinstance(entries, list):
+        die(f'decomp.json `{key}` must be a list of {{"pattern": "<regex>", "reason": "<why>"}}')
+    found = []
+    for i, e in enumerate(entries, 1):
+        def reject(why):
+            die(f"decomp.json `{key}` entry {i} {json.dumps(e)}: {why}")
+
+        pattern, reason = (e.get("pattern"), e.get("reason")) if isinstance(e, dict) else (None, None)
+        if not isinstance(pattern, str) or not pattern:
+            reject('it needs a "pattern", a regex')
+        if not isinstance(reason, str) or not reason.strip():
+            reject('it needs a "reason"')
+        try:
+            found.append((re.compile(pattern), reason.strip()))
+        except re.error as error:
+            reject(f"not a valid regex: {error}")
+    return found
 
 
 def cmd_contract_keys(a):
@@ -1188,6 +1220,7 @@ def scan(text, headers=(), shared=()):
     pragmas = [re.compile(a) for a in CFG.get("pragma_allow", [])]
     attributes = [re.compile(a) for a in CFG.get("attribute_allow", [])]
     banned = BANNED + [(b, "contract ban") for b in CFG.get("banned", [])]
+    leftovers, comment_bans, placeholders = (pattern_list(k) for k in PATTERN_KEYS)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     code_text, bare_text = lexed(text)
     lines = text.split("\n")
@@ -1232,6 +1265,17 @@ def scan(text, headers=(), shared=()):
         if DIRECTIVE_PRAGMA.match(code) and not any(a.search(bare) for a in pragmas):
             refuse("pragma not in allowlist")
         comment = "".join(c if c != b else " " for c, b in zip(line, bare))  # what bare blanked
+        used = [] if inc else IDENTIFIER.findall(code)  # an include names a file, not an identifier
+        for pattern, reason in leftovers:
+            left = next((x for x in used if pattern.fullmatch(x)), None)
+            if left:
+                refuse(f"decompiler leftover {left} ({reason})")
+        said = MARKER.sub("", comment)
+        for pattern, reason in comment_bans:
+            if pattern.search(said):
+                refuse(f"banned in a comment ({reason})")
+        if any(pattern.fullmatch(x) for pattern, _ in placeholders for x in used):
+            debt.append({"kind": "placeholder-name", "line": n, "text": line.strip()})
         if FAKEMATCH.search(comment):
             if CFG.get("fakematch") == "forbidden":
                 refuse("fakematch comment while the fakematch rule is forbidden")
@@ -5291,6 +5335,7 @@ def search_context(t, compiler, tree, text):
 
     entry = next((x for x in toolchain()["tools"] if x["name"] == compiler), None)
     put(t["id"], compiler, CFG["build"], CFG["diff"], json.dumps(entry, sort_keys=True))
+    put(json.dumps([CFG.get(k) for k in PATTERN_KEYS]))  # a cached score never outlives a list that now refuses it
     for rel in [t["expected"], SYMBOLS] + beside(tree, t["source"], text):
         f = Path(tree) / rel
         put(rel, file_sha(f) if f.is_file() else "")
@@ -7111,6 +7156,10 @@ def main():
     CFG.setdefault("integration_branch", "main")
     CFG.setdefault("frozen", {"decomp-setup": ["decomp.json", "toolchain.json", "DECOMP.md", "tools"],
                               "decomp-start": ["inventory.json", "expected"]})
+    # A bad entry stops every command but the start of a candidate run, which may be the one that repairs it.
+    if not (a.cmd == "revalidate" and a.candidate and not a.judged_for):
+        for key in PATTERN_KEYS:
+            pattern_list(key)
     sweep_temp()
     try:
         a.f(a)

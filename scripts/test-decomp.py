@@ -658,6 +658,116 @@ def test_revalidate_still_refuses_a_violation_the_ref_itself_writes(base):
            "legacy debt covers what was there before, never what a repair adds", r)
 
 
+# ---------- the contract's pattern lists ----------
+
+def entry(pattern, reason="the user's own tool writes it"):
+    return {"pattern": pattern, "reason": reason}
+
+
+# Spellings a tool could leave behind. They are this suite's own: the tool holds no list of its own.
+LEFTOVERS = {"leftover_patterns": [entry(r"tmpvar_\d+", "invented local"), entry("word4", "invented type")]}
+COMMENT_BANS = {"comment_ban_patterns": [entry(r"(?i)\bacmetool\b", "names a tool")]}
+PLACEHOLDERS = {"placeholder_patterns": [entry(r"fn_[0-9A-F]{8}", "named after its address")]}
+
+
+def test_pattern_leftover_identifier_is_refused_with_its_line(base):
+    for d, line in each(base, ["int tmpvar_12 = 0;", "word4 total;", "void g(void) { p->tmpvar_3 = 1; }"]):
+        expect_guardrail(Project(d, source=CLEAN + line + "\n", config=LEFTOVERS), "line 3", "leftover", line)
+
+
+def test_pattern_leftover_in_a_comment_a_string_or_part_of_a_name_is_accepted(base):
+    source = CLEAN + ('/* tmpvar_1 word4 */\n// word4\nconst char *s = "tmpvar_1 word4";\n'
+                      "int my_tmpvar_1, word40;\n#include <word4.h>\n")
+    expect_match(Project(base, source=source, config=LEFTOVERS))
+
+
+def test_pattern_comment_ban_is_refused_with_its_line(base):
+    lines = ["// recovered with AcmeTool", "int a; /* acmetool said so */", "/*\n * from acmetool\n */"]
+    for d, line in each(base, lines):
+        quoted = "from acmetool" if "\n" in line else line
+        expect_guardrail(Project(d, source=CLEAN + line + "\n", config=COMMENT_BANS), "comment", "names a tool", quoted)
+
+
+def test_pattern_comment_ban_ignores_code_strings_and_the_marker(base):
+    bans = {"comment_ban_patterns": COMMENT_BANS["comment_ban_patterns"] + [entry("decomp|u0001", "a project word")]}
+    source = CLEAN + 'int acmetool = 1;\nconst char *s = "acmetool";\n'
+    expect_match(Project(base, source=source, config=bans))
+
+
+def test_pattern_rules_reach_an_included_project_header(base):
+    p = Project(base, source=MARK + '#include "old.h"\nint f(void) { return 1; } /* MATCH */\n',
+                headers={"old.h": "// acmetool\nextern int tmpvar_9;\n"}, config=dict(LEFTOVERS, **COMMENT_BANS))
+    expect_guardrail(p, "include/old.h: line 1", "include/old.h: line 2")
+
+
+def test_pattern_placeholder_name_is_debt_and_changes_no_result(base):
+    lines = ["int fn_00401000(void) { return fn_00402000(); }", "int renamed(void) { return 0; }",
+             '// fn_00403000\nconst char *s = "fn_00403000";']
+    _, out = expect_match(Project(base, source=CLEAN + "\n".join(lines) + "\n", config=PLACEHOLDERS))
+    expect(out["debt"] == [owed("placeholder-name", 3, lines[0])], f"one debt entry per line of code: {out}")
+
+
+def test_pattern_placeholder_name_is_counted_in_the_attempt_record(base):
+    p = Project(base, status="claimed", config=PLACEHOLDERS)
+    p.branch(f"w/{TID}", {SOURCE: CLEAN + "int fn_00401000(void);\n"})
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "debt blocks no match", r)
+    expect(p.lines("attempts.jsonl")[-1]["debt"] == {"placeholder-name": 1}, f"{p.lines('attempts.jsonl')}")
+
+
+def test_pattern_lists_absent_or_empty_switch_their_rules_off(base):
+    source = CLEAN + "int tmpvar_12; word4 w; // recovered with acmetool\nint fn_00401000(void);\n"
+    empty = {"leftover_patterns": [], "comment_ban_patterns": [], "placeholder_patterns": []}
+    for d, config in each(base, [{}, empty]):
+        _, out = expect_match(Project(d, source=source, config=config))
+        expect(out["debt"] == [], f"the tool has no entry of its own: {out}")
+
+
+def test_pattern_bad_entry_is_rejected_naming_the_list_and_the_entry(base):
+    cases = [("leftover_patterns", entry("tmp(")), ("comment_ban_patterns", {"pattern": "acme"}),
+             ("placeholder_patterns", {"pattern": "fn_.*", "reason": "  "}),
+             ("leftover_patterns", {"reason": "no pattern"}), ("comment_ban_patterns", "acme")]
+    for d, (key, bad) in each(base, cases):
+        r = Project(d, config={key: [entry("fine"), bad]}).run("check", TID)
+        expect(r.returncode == 1 and key in r.stderr and "entry 2" in r.stderr and json.dumps(bad) in r.stderr,
+               f"{key} {bad!r} should be rejected by name", r)
+    r = Project(sub(base, "shape"), config={"leftover_patterns": "tmp"}).run("check", TID)
+    expect(r.returncode == 1 and "leftover_patterns" in r.stderr and "list" in r.stderr, "not a list", r)
+
+
+def test_pattern_leftover_in_a_search_candidate_is_not_built(base):
+    p = search_project(base, config=LEFTOVERS)
+    r, out = search(p, in_function("PERM_GENERAL(int tmpvar_1;, int right_a;)"))
+    expect(out is not None and out["counts"]["guardrail"] == 1, "the leftover is refused as in check", r)
+
+
+def test_pattern_added_after_a_match_is_legacy_debt_at_revalidate(base):
+    line = "int tmpvar_12; // acmetool"
+    p = Project(base, status="integrated", source=CLEAN + line + "\n", config=dict(LEFTOVERS, **COMMENT_BANS))
+    r = p.run("revalidate")
+    expect(r.returncode == 0 and "REGRESSED" not in r.stdout, "a list added later is no regression", r)
+    expect(r.stdout.count(f"LEGACY {TID} on main: ") == 2 and line in r.stdout, "both rules, with the line", r)
+    expect(p.status() == "revalidated", "the match stands", r)
+
+
+def test_pattern_added_by_a_candidate_is_legacy_debt(base):
+    p = started_project(base, source=CLEAN + "int tmpvar_12;\n")
+    p.branch("c/lists", {"decomp.json": config_with(p, **LEFTOVERS)})
+    r = p.run("revalidate", "--candidate", "c/lists")
+    expect(r.returncode == 0 and f"LEGACY {TID} on c/lists: " in r.stdout, "turning a list on undoes nothing", r)
+    expect_nothing_recorded(p, r)
+
+
+def test_pattern_keys_are_listed_by_contract_keys_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "no value is printed for a list", r)
+    for key in ("leftover_patterns", "comment_ban_patterns", "placeholder_patterns"):
+        expect(f"optional key `{key}`" in r.stderr, f"{key} should be listed as optional", r)
+
+
 # ---------- target editions ----------
 
 def sub(base, name):
