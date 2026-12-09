@@ -7,8 +7,8 @@ Standard library only. Run from the project root: python tools/decomp.py <cmd>.
 
 Sections are marked by a banner line `# ---------- name ----------`; search for it.
 Sections, in file order: environment; tickets; ledger; ticket lifecycle; build and
-compare; commands; twins; port; check trail and the template-search gate; template search;
-template search: the priors, and which candidates a block tries when it cannot try
+compare; commands; twins; port; check trail and the template-search gate; flag claims;
+template search; template search: the priors, and which candidates a block tries when it cannot try
 them all; template search: the compile-slot pool; template search: the compiler
 launcher; template search: the block scheduler; template search: tuning and the
 performance log; template search: learning across rounds, mutation, crossover, and
@@ -1382,10 +1382,13 @@ def adapter(template, t, compiler, obj, report, tree, environment, source=None, 
     return launch(fill(template, t, compiler, obj, report, tree, source, alternate), tree, environment)
 
 
-def build_unit(environment, t, compiler, tree, source, objdir, report=""):
-    """Run the build adapter on source (as the template should see it) into objdir. Returns (obj, failure log or '')."""
+def build_unit(environment, t, compiler, tree, source, objdir, report="", alternate=""):
+    """Run the build adapter on source (as the template should see it) into objdir. Returns (obj, failure log or '').
+
+    alternate names one of the contract's alternate flag sets. Only a flag claim's trial gives one.
+    """
     obj = str(Path(objdir) / f"{t['unit']}.obj")
-    b = adapter(CFG["build"], t, compiler, obj, report, tree, environment, source)
+    b = adapter(CFG["build"], t, compiler, obj, report, tree, environment, source, alternate)
     if b.returncode != 0:
         return obj, (b.stderr or b.stdout)[-4000:]
     return obj, ""
@@ -2213,6 +2216,10 @@ def gate(t):
     latest = entries[-1]
     if latest["by"] == "check" and latest["result"] == "bytes-match":  # a round's match is not one until check says so
         return False, "the latest check matched"
+    claimed = claimed_alternate(t["id"], entries)
+    if claimed:
+        return False, (f"the latest check made a flag claim: its source matches under the alternate `{claimed}`, "
+                       "which no template fixes")
     category = latest["category"]
     if category in GATE_CLOSES:
         return False, f"the latest category, {category}, needs a stop or a report, which no template fixes"
@@ -2262,11 +2269,99 @@ def unchanged_check(tid, fingerprint, report):
     return last if stands else None
 
 
+# ---------- flag claims ----------
+
+ALTERNATES_TRIED = "alternates.json"  # in check_dir: what the ticket's last trial of the alternates found
+FLAG_CLAIM_LINE = ("flag claim: this source equals the original in every byte under the alternate `{name}`, and not "
+                   "under the contract's flags. It is no match. Stop: commit the source and report `local: differ`, "
+                   "category `optimization`, with `{name}` in the note.")
+
+
+def claim_dir(tid):
+    """Where a ticket's flag claim keeps its checkpoint: on this machine only, shared by every worktree."""
+    return checkout_dir() / "claim" / tid
+
+
+def alternates_tried(tid, fingerprint):
+    """What the trial of the alternates found for these inputs of ticket tid, or None when none ran on them."""
+    state = read_json(check_dir(tid) / ALTERNATES_TRIED)
+    return state if fingerprint and state.get("fingerprint") == fingerprint else None
+
+
+def claimed_alternate(tid, entries):
+    """The alternate the ticket's latest `check` (in entries, its trail) made a flag claim under, or None."""
+    last = next((r for r in reversed(entries) if r["by"] == "check"), {})
+    return (alternates_tried(tid, last.get("fingerprint")) or {}).get("flag_claim")
+
+
+def try_alternates(environment, t, compiler, tree):
+    """Build t's unit as tree holds it once under each of the contract's alternates, and compare each build.
+
+    Returns the names (tried, matched, skipped), each in the contract's order. An alternate is skipped when
+    its own compiler is not usable on this machine: the check it belongs to goes on. Each diff report is
+    thrown away with its object, so the report of the contract's build stays the ticket's.
+    """
+    usable = {x["name"] for x in toolchain()["tools"]} - set(environment.unusable)
+    tried, matched, skipped = [], [], []
+    for name, entry in alternates().items():
+        own = entry.get("compiler") or compiler
+        if own and own not in usable:
+            skipped.append(name)
+            continue
+        tried.append(name)
+        with temp_folder("obj") as objdir:
+            report = str(Path(objdir) / "diff.txt")
+            obj, failure = build_unit(environment, t, own, tree, t["source"], objdir, report, alternate=name)
+            if not failure and diff_unit(environment, t, own, tree, t["source"], obj, report)[0] == "bytes-match":
+                matched.append(name)
+    return tried, matched, skipped
+
+
+def keep_claim(t, tree, matched):
+    """Keep the source that matched under the alternates `matched`, and its hash, as the claim's checkpoint."""
+    data = (Path(tree) / t["source"]).read_bytes()
+    kept = claim_dir(t["id"])
+    remove_tree(kept)
+    kept.mkdir(parents=True)
+    (kept / Path(t["source"]).name).write_bytes(data)
+    claim = {"ticket": t["id"], "unit": t["unit"], "alternate": matched[0], "matched": matched,
+             "source": t["source"], "source_sha256": sha(data), "unix": now()}
+    (kept / "claim.json").write_text(json.dumps(claim, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def alternate_fields(environment, t, compiler, fingerprint, result, asked):
+    """What `check` says about the alternates for a result on these inputs: (fields, whether it built now).
+
+    The alternates are tried once per input fingerprint, only on a `differ`, and only when the writer
+    asked (the `optimization` category or `--alternates`) or the ticket's attempts have stalled. A later
+    check of the same inputs replays what the trial found.
+    """
+    state, built = alternates_tried(t["id"], fingerprint), False
+    if state is None:
+        if result != "differ" or not alternates() or not (asked or stalled(trail(t["id"]))):
+            return {}, False
+        tried, matched, skipped = try_alternates(environment, t, compiler, os.getcwd())
+        state = {"fingerprint": fingerprint, "tried": tried, "skipped": skipped,
+                 "flag_claim": matched[0] if matched else None}
+        if matched:
+            keep_claim(t, os.getcwd(), matched)
+        (check_dir(t["id"]) / ALTERNATES_TRIED).write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+        built = True
+    fields = {"alternates_tried": state["tried"]}
+    if state["skipped"]:
+        fields["alternates_skipped"] = state["skipped"]
+    if state["flag_claim"]:
+        fields["flag_claim"] = state["flag_claim"]
+    return fields, built
+
+
 def print_check(t, result, differ_bytes, report, debt, **more):
-    """The one JSON line of `check`, with the gate as the trail has it now."""
+    """The one JSON line of `check`, with the gate as the trail has it now, then the line of a flag claim."""
     is_open, reason = gate(t)
     print(json.dumps({"result": result, "differ_bytes": differ_bytes, "report": str(report),
                       "search_open": is_open, "search_reason": reason, "debt": debt, **more}))
+    if more.get("flag_claim"):
+        print(FLAG_CLAIM_LINE.format(name=more["flag_claim"]))
 
 
 def cmd_check(a):
@@ -2276,23 +2371,32 @@ def cmd_check(a):
     environment, compiler = prepare(t)
     report = check_dir(t["id"]) / "diff.txt"  # one path per ticket: this check's report replaces the last one's
     fingerprint = input_fingerprint(t, compiler, os.getcwd())
+    asked = a.alternates or a.category == "optimization"
     last = None if a.force else unchanged_check(t["id"], fingerprint, report)
-    if last:  # nothing is built or recorded, so it is no attempt
-        note = "nothing that decides the result changed since the last check, so nothing was built or recorded: "                "make a change or stop"
+    if last:  # the contract's build is not repeated and nothing is recorded, so it is no attempt
+        more, built = alternate_fields(environment, t, compiler, fingerprint, last["result"], asked)
+        note = ("nothing that decides the result changed since the last check, so " +
+                ("the contract's build was not repeated and nothing was recorded. The alternates were not yet "
+                 "tried on this source, so each was built once" if built else
+                 "nothing was built or recorded: make a change or stop"))
         if a.category and a.category != last["category"]:  # a category belongs to the attempt that read it
             note += f". The category was not updated: that check's stays {last['category'] or 'unset'}"
-        print_check(t, last["result"], last["differ_bytes"], report, last.get("debt", []), unchanged=True, note=note)
+        print_check(t, last["result"], last["differ_bytes"], report, last.get("debt", []), unchanged=True, note=note,
+                    **more)
         if last.get("message"):
             print(last["message"])
         return
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(b"")
+    if a.force:  # judged again in full: what the last trial of the alternates found no longer stands
+        (report.parent / ALTERNATES_TRIED).unlink(missing_ok=True)
     debt = []
     result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report), debt)
     category = "" if result == "bytes-match" else a.category or ("build-fail" if result == "build-fail" else "")
     append_trail(t["id"], "check", result, n, category, fingerprint=fingerprint,
                  report_sha256=file_sha(report) if report.is_file() else None, message=log, debt=debt)
-    print_check(t, result, n, report, debt)
+    more, _ = alternate_fields(environment, t, compiler, fingerprint, result, asked)
+    print_check(t, result, n, report, debt, **more)
     if log:
         print(log)
 
@@ -7336,7 +7440,8 @@ def main():
     x = s.add_parser("dossier"); x.add_argument("id"); x.add_argument("--gaps", action="store_true")
     x.set_defaults(f=cmd_dossier)
     x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
-    x.add_argument("--force", action="store_true"); x.set_defaults(f=cmd_check)
+    x.add_argument("--force", action="store_true"); x.add_argument("--alternates", action="store_true")
+    x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
     x.add_argument("--category"); x.add_argument("--branch"); x.add_argument("--template-round", action="store_true")
     x.set_defaults(f=cmd_verify)

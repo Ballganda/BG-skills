@@ -55,7 +55,7 @@ Tag every failed attempt with exactly one, the one that best explains the first 
 | `data-layout` | a field offset or structure size |
 | `calling-convention` | argument passing, stack cleanup, `this` passing |
 | `inlining` | a call the original inlined, or an inline the original called |
-| `optimization` | compiler behaviour no source change in the function reaches (suspect the contract's flags) |
+| `optimization` | compiler behaviour no source change in the function reaches, such as an exception or unwind frame on one side only (suspect the contract's flags; `check` tries the contract's alternates) |
 | `unit-order` | the position of the function or its data within its unit |
 | `unknown` | none of the above |
 
