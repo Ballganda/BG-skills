@@ -40,6 +40,8 @@ If any ticket is `blocked-reference` and no repair is running, start one backgro
 
 When it reports, re-run `revalidate --ref <its branch>` yourself, because its own result does not count. On exit 0: merge the branch, `release <id> --to open` for each ticket it fixed, run `revalidate`, then `unlock reference`. On a regression (exit 5): discard the branch, `unlock reference`, and leave the tickets blocked with a note. On exit 6 with `SKIPPED` lines, this machine could not rebuild every match the repair could break: keep the branch, `unlock reference`, and tell the user it needs a machine that can.
 
+**Parked tickets.** For each `blocked-contract` ticket, run `unpark <id> --by <your name>`. It succeeds only once the contract names the flags its claim proves for the unit, and exits 1 for any other, which stays parked: leave it, and `report` keeps listing it. A returned ticket is yours, claimed, with its branch `w/<id>` kept. Run the ordinary `verify <id> --model <the writer's model> --category none` on that branch (as in step 5, with no `--alternate`), then the ordinary audit on a `bytes-match`, and merge and `integrate` on an audit pass. A ticket whose branch does not match under the unit's new flags is `release <id>`d to open, with a `note` saying so: it is no match, and a writer may take it again. Never start a writer for a parked ticket.
+
 ### 3. Port open twins
 
 A twin of a matched function may need no writer. Run `python tools/decomp.py port`, which lists each ready ticket that has a matched twin not yet tried, one `<ticket id> <donor id>` per line. A port is the tool's work alone, so start no subagent for it. Take the listed tickets one at a time:

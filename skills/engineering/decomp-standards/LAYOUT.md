@@ -55,7 +55,17 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - An absent key, an empty list, and `"None"` are the same: nothing is built under any alternate.
 - Every command stops, naming the entry, when one has no usable name, neither flags nor a compiler, or no evidence. Only the start of `revalidate --candidate` goes on, as for a pattern list.
 - A compiler that only an alternate names is needed only to build under that alternate.
-- No unit is matched under an alternate. `search` builds with the contract's flags only.
+- No unit is matched under an alternate unless the contract names it for that unit (see [Unit alternates](#unit-alternates)). `search` builds with the unit's own flags.
+
+#### Unit alternates
+
+- One optional key, `unit_alternates`, mirroring the contract's Toolchain section: the alternate each unit is built under, once the user accepted that unit's [flag claims](#flag-claim) through `/decomp-setup`.
+- It is `"None"` or a map of unit id to the name of one of the contract's `alternates`. Only the user's accepted change puts an entry there, on a candidate branch ([change flow](#change-flow)): the tool never writes it.
+- A unit with an entry is built, in every command that builds it (`check`, `verify`, `revalidate`, `search`, `link`), under that alternate: its name is passed as `{alternate}`, and the alternate's `compiler`, when it has one, builds the unit. A `unit_compilers` entry of the unit still wins.
+- `check` does not try the unit's own alternate again as one of its alternates.
+- An absent key, an empty map, a unit with no entry and `"None"` are the same: the unit is built as before, with the contract's flags and no name.
+- Every command stops, naming the key, when it is not a map, or an entry names an alternate the contract does not list.
+- A project past setup reaches the key through the skill-upgrade section of `/decomp-setup`: it is offered with the alternates, and an absent key leaves behaviour as before.
 - `verify` judges the contract's build. It builds under an alternate only to confirm a flag claim, with `--alternate`: see [verify](#verify).
 - `check` judges the contract's build. On a difference that looks like flags it also builds under each alternate, which can end in a [flag claim](#flag-claim), never in a match.
 
@@ -163,7 +173,7 @@ claimed_at:
 | `open` | Ready to work | `gen-tickets`, `release` |
 | `claimed` | A writer has it (one claim per unit at a time) | `claim` |
 | `blocked-reference` | Waiting on a shared declaration fix | `release --to blocked-reference` |
-| `blocked-contract` | Parked on a confirmed [flag claim](#flag-claim) until the contract names the unit's flags; never a match | `verify --alternate` |
+| `blocked-contract` | Parked on a confirmed [flag claim](#flag-claim) until the contract names the unit's flags; never a match | `verify --alternate` (leaves it: `unpark`) |
 | `bytes-match` | Clean build matched every byte; audit pending | `verify` |
 | `matched` | Audit passed; counts toward progress | `audit pass` |
 | `integrated` | Merged into the integration branch | `integrate` |
@@ -182,10 +192,11 @@ All lines are JSON, one per line, with Unix times.
   - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
   - `flag_claim`, the alternate's name, is added only to the attempt of a flag claim that [`verify --alternate`](#verify) confirmed. Its `result` is `differ`.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
-- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`, `flag-claim`).
+- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`, `flag-claim`, `unparked`).
   - `blocked-at-dispatch`: [`release --gap-list`](#claim-and-release) blocked the ticket. A block by any other `release` records nothing.
   - `unblocked`: `release` reopened a `blocked-reference` ticket.
   - `flag-claim`: [`verify --alternate`](#verify) confirmed a flag claim in a clean tree and parked the ticket.
+  - `unparked`: [`unpark`](#unpark) returned a parked ticket to the coordinator. It holds `unit` and `alternate`.
   - A `flag-claim` event also holds `unit`, `alternate`, `source_sha256` (the source on the writer's branch), `evidence`, and `attempt`.
   - Its `evidence` is the path of the diff report of the alternate's build, `ledger/evidence/<attempt id>.<alternate>.txt`.
   - It is no match: `matches.jsonl` gains nothing.
@@ -222,6 +233,7 @@ Commands with detail link to their section below the table.
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
 | `next [--n N] [--first ID --reason TEXT]` | List ready tickets: by tier, most open twins first, then smallest. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
+| `unpark <id> --by <name>` | Return a parked ticket to the coordinator once the contract names its claimed alternate for the unit. See [unpark](#unpark) |
 | `check <id> [--category <c>] [--force]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
 | `search <id> <template file>` | One template round: try every candidate of a template, report the closest. See [search](#search) |
 | `search <id> --stop` | Stop the ticket's background search. See [search](#search) |
@@ -266,7 +278,7 @@ Commands with detail link to their section below the table.
 - It is for the skill upgrade.
 - It reads `DECOMP.md` and prints the `decomp.json` keys its lines give, as one JSON line (`template_search`, `fakematch`).
 - An old "Permuter:" line is read as the "Template search:" line.
-- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`, `alternates`). No contract line is read for one, so it is never part of the JSON.
+- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`, `alternates`, `unit_alternates`). No contract line is read for one, so it is never part of the JSON.
 - Markdown emphasis on a bullet's name or value (bold, italic, backticks) is ignored.
 - It stops when a line is missing or unclear.
 
@@ -440,6 +452,17 @@ Commands with detail link to their section below the table.
   - It appends one note, `gap: ` then the lines of `dossier <id> --gaps` joined by `; `.
   - It records a `blocked-at-dispatch` event, which [`report`](#report) counts.
   - It exits 1 and changes nothing when the list is empty, as it is without a `reference` key, or when `--to` is not `blocked-reference`.
+
+### unpark
+
+- `unpark <id> --by <name>` moves a `blocked-contract` ticket to `claimed`, held by the coordinator, and records an `unparked` event.
+- It does this only when the contract's `unit_alternates` names, for the ticket's unit, the alternate in the ticket's latest `flag-claim` event.
+  - Otherwise it exits 1 and changes nothing: the ticket stays `blocked-contract`, and `report` still lists its claim. That covers a unit whose flags did not change, a unit moved to another alternate than the claimed one, and a ticket that is not parked.
+- It takes the unit's lock as `claim` does, and exits 3 when another writer holds the unit.
+- It builds nothing, judges nothing and records no match. The coordinator then runs the ordinary [`verify`](#verify) and audit on the kept branch `w/<id>`, which build under the unit's flags.
+  - A branch that matches there is an ordinary match, audited and integrated like any other.
+  - A branch that does not is released to `open` with `release`, as after any difference, and no match is recorded.
+- A claim against an alternate the user did not accept is never unparked.
 
 ### check
 
@@ -1411,7 +1434,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
   - Empty: build with the contract's flags, as without the placeholder.
   - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
-  - Only `alternates`, the trial of a [flag claim](#flag-claim), and [`verify --alternate`](#verify) pass a name.
+  - Only `alternates`, the trial of a [flag claim](#flag-claim), [`verify --alternate`](#verify), and a unit the contract's [`unit_alternates`](#unit-alternates) names pass a name. The last passes it in every build of that unit.
   - Under a name, `{compiler}` is the set's compiler where it names one.
   - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.
