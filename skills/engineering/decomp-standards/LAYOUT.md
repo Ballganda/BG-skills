@@ -21,6 +21,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 | `ledger/` | `attempts.jsonl`, `matches.jsonl`, `events.jsonl`, `ports.jsonl`, `evidence/`, `github.json` | `decomp.py` only |
 | `PATTERNS.md` | Proven lessons | `/decomp-run` |
 | `OPEN.md` | Recurring unsolved failures | `decomp.py report` |
+| `DEBT.md` | The matched tickets that carry [debt](GUARDRAILS.md#debt), by kind | `decomp.py report` |
 
 ### decomp.json
 
@@ -610,7 +611,7 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
 ### report
 
 - It prints progress, attribution, learning metrics, and early warning.
-- It regenerates `OPEN.md` and checks `PATTERNS.md`.
+- It regenerates `OPEN.md` and `DEBT.md` and checks `PATTERNS.md`.
 - It prints one `claims:` line after the `status:` line.
   - The line lists each `claimed`, `bytes-match` or `matched` ticket with its claimant (`<id> <claimant>`, comma-separated), or `none`.
 - It prints one `state:` line computed from ticket statuses.
@@ -634,6 +635,13 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
 - It prints one `gaps:` line: `<n> blocked at dispatch by the gap list`.
   - It counts the `blocked-reference` tickets whose latest `blocked-at-dispatch` or `unblocked` event is `blocked-at-dispatch`.
   - A gap a writer or `port` reported is not counted, and a reopened ticket leaves the count.
+- It prints one `debt:` line: `steering <n>, pointer-arithmetic <n>, placeholder-name <n>, legacy <n> (<n> matched functions affected)`.
+  - Each count is the number of matched tickets that carry that kind. The last number is the matched tickets that carry any.
+  - It is computed at report time from the source of the integration branch, not from the ledger: a line removed there leaves the count and `DEBT.md` at the next `report`.
+  - Each unit's source is read and scanned once. A debt line belongs to the function whose `@decomp` marker precedes it, and a ticket whose marker the source does not hold carries none.
+  - A matched ticket that trips a refusal rule now carries `legacy`. Open and claimed tickets are not counted.
+  - A project with no debt reads zero for every kind. The percentages of `bytes:` and `functions:` are not changed by debt.
+- `DEBT.md` is written by `report` and holds one section per kind (`steering`, `pointer-arithmetic`, `placeholder-name`, `legacy`) with the count and the ticket ids, or `None.`. A ticket stands under each kind it carries.
 - The milestone is `link_milestone` in `decomp.json`, mirrored in the contract's Tracking section.
 - It is a percentage of the in-scope bytes (`"10%"`) or a byte count (`65536`), used as given.
 - Without it, the milestone is 5% of the in-scope bytes with a floor of 16 KB (16384 B).

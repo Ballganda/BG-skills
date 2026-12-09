@@ -70,6 +70,10 @@ A run limited to a few tickets ends with `more`, never with something that looks
 
 Run the tool's `report` and read its `twins:` line. It counts the twin groups, the open functions that already have a matched twin, and the matches made by port, which no model wrote. A port counts only once its match has passed the audit.
 
+**How much of what is matched is a shortcut?**
+
+Run the tool's `report` and read its `debt:` line. It counts the matched functions that carry each kind of debt: `steering`, `pointer-arithmetic`, `placeholder-name` and `legacy`. The generated `DEBT.md` lists the tickets under each kind, so you can pay them down when you choose. The count is read from the integration branch's source each time, so a line you remove disappears from it. Debt never lowers the percentage matched.
+
 **How many writers has the gap check saved?**
 
 Run the tool's `report` and read its `gaps:` line. It counts the tickets that are blocked now because of their gap list. A gap a writer or a port found is not counted, and a ticket leaves the count when it is reopened after repair.
