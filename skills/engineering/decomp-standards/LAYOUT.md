@@ -488,7 +488,7 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
   - An alternate whose compiler is not usable on this machine is skipped and named in `alternates_skipped`. The check goes on.
   - A build that fails under an alternate is no match under it.
   - The diff reports of these builds are thrown away: the ticket's report stays that of the contract's build.
-- The alternates are tried once per [input fingerprint](#unchanged-check). `--force` tries them again, after the contract's build.
+- The alternates are tried once per [input fingerprint](#unchanged-check). `--force` drops what the last trial found, so they are tried again when one of the three holds.
 - `alternates_tried` lists the alternates that were built.
 - `flag_claim` is the name of the first alternate, in the contract's order, whose build equals the original in every byte. It is absent when none does.
 - With a claim, `result` stays `differ`, and `differ_bytes` and the report stay those of the contract's build. The trail record is that of any differing check.
