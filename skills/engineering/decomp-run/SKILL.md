@@ -58,9 +58,12 @@ Run `port` again until it lists only tickets left for a later pass or another ma
 
 Fill free writer slots (the contract's cap) from `python tools/decomp.py next --n <free slots>`, which lists by tier, then most open twins, then smallest. It leaves out a ticket with a matched twin not yet tried by `port`, because a port may settle it. Use `--first <id> --reason <text>` only for a requirement the user stated, with that requirement as the reason. Per ticket:
 
+- **Gap check**, before anything else: `python tools/decomp.py dossier <id> --gaps`. Each line it prints is a reference the symbol map cannot name, so no writer's source could be proven to match. On any line, start no writer: `claim <id> --by gap-list`, then `release <id> --to blocked-reference --gap-list`, which writes the lines as the ticket's note and records why it was blocked. Commit as step 5 says, and fill the slot from `next` again. Such a ticket is not an attempted one. No output means dispatch it, which is also what a project with no reference adapter gets. On another exit than 0, tell the user what the tool printed.
 - **Model**: the contract's model for the ticket's tier. Escalate to the next tier's model once the ticket's notes show the contract's number of attempts with no fall in differ bytes, or when its category is listed in `OPEN.md`. A template round counts as one attempt in these notes, however many candidates it tried. Never escalate a `reference-gap`: that is a repair. A port's note is no writer's attempt.
 - `claim <id> --by <writer name>`, then `git worktree add <path> -b w/<id> <integration branch>`.
 - Start a background writer subagent on that model, working in that worktree. Tell it to call the Skill tool with `decomp-match` for the ticket path, commit to `w/<id>`, and reply in the report format the skill defines.
+
+When the gap check blocked a ticket, go to step 2 for it if no repair is running, even when no other ticket is ready.
 
 ### 5. Judge each report
 

@@ -178,7 +178,9 @@ All lines are JSON, one per line, with Unix times.
   - `debt` is the count of [debt](GUARDRAILS.md#debt) lines per kind in the source `verify` judged, such as `{"steering": 1, "pointer-arithmetic": 2}`, and `{}` when there is none.
   - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
-- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`).
+- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`).
+  - `blocked-at-dispatch`: [`release --gap-list`](#claim-and-release) blocked the ticket. A block by any other `release` records nothing.
+  - `unblocked`: `release` reopened a `blocked-reference` ticket.
   - A `link` event also holds `result`: `pass`, `mismatch`, or `fail` when a source unit did not build or the adapter failed.
   - A `link` event also holds `edition`.
   - A `link` event also holds `units`: the units linked from source.
@@ -425,6 +427,10 @@ Commands with detail link to their section below the table.
 - `release` also ends the ticket's [background search](#background-search) and drops what it found.
 - `release` also removes the ticket's `check` and `port` reports, what its last trial of the alternates found, and its winning sources.
 - `release` keeps the checkpoint of a [flag claim](#flag-claim).
+- `release <id> --to blocked-reference --gap-list` blocks a claimed ticket for its [gap list](#dossier). `/decomp-run` uses it at dispatch, and starts no writer for the ticket.
+  - It appends one note, `gap: ` then the lines of `dossier <id> --gaps` joined by `; `.
+  - It records a `blocked-at-dispatch` event, which [`report`](#report) counts.
+  - It exits 1 and changes nothing when the list is empty, as it is without a `reference` key, or when `--to` is not `blocked-reference`.
 
 ### check
 
@@ -602,6 +608,9 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
   - A port that the audit refused, with a writer's match after it, is not one.
   - Without a `reference` key it counts the byte-identical groups, and `report` says once on stderr that the reference adapter is absent.
   - The line is left out, with the reason on stderr and the rest of `report` as it is, when an in-scope function has no expected bytes or the [twin index](#twins) cannot be built.
+- It prints one `gaps:` line: `<n> blocked at dispatch by the gap list`.
+  - It counts the `blocked-reference` tickets whose latest `blocked-at-dispatch` or `unblocked` event is `blocked-at-dispatch`.
+  - A gap a writer or `port` reported is not counted, and a reopened ticket leaves the count.
 - The milestone is `link_milestone` in `decomp.json`, mirrored in the contract's Tracking section.
 - It is a percentage of the in-scope bytes (`"10%"`) or a byte count (`65536`), used as given.
 - Without it, the milestone is 5% of the in-scope bytes with a floor of 16 KB (16384 B).
