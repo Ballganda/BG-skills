@@ -42,6 +42,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -2694,6 +2695,91 @@ def test_report_states_finished_when_every_ticket_is_revalidated(base):
 def test_report_does_not_state_finished_for_integrated_tickets(base):
     p = started_project(base, status="revalidated", files=second_ticket(status="integrated"))
     expect(state_of(p) == "more", "integrated, not revalidated, is not finished", p.run("report"))
+
+
+def twins_counted(p):
+    """The counts on the `twins:` line of `report`: (groups, open with a matched twin, matched by port)."""
+    r = p.run("report")
+    got = re.fullmatch(r"\s*(\d+) groups, (\d+) open with a matched twin, (\d+) matched by port",
+                       report_line(r, "twins:"))
+    expect(r.returncode == 0 and got is not None, "report should count the twins", r)
+    return tuple(map(int, got.groups()))
+
+
+def test_report_counts_twin_groups_and_the_open_functions_with_a_matched_twin(base):
+    p = twins_project(base, TWIN_SET)
+    expect(twins_counted(p) == (2, 2, 0), f"two groups, two getters beside the matched one: {twins_counted(p)}")
+    expect(len(ref_calls(p)) == 6, f"the index is built once: {ref_calls(p)}")
+    set_functions(p, TWIN_SET | {0x401200: {"bytes": getter(0x500008), "status": "matched"}})
+    expect(twins_counted(p) == (2, 1, 0), f"one fewer once it is matched: {twins_counted(p)}")
+
+
+def test_report_counts_zero_twins_where_no_function_has_one(base):
+    p = twins_project(base, {0x401000: fn_bytes(b"\x57"), 0x401100: fn_bytes(b"\x58")})
+    expect(twins_counted(p) == (0, 0, 0), f"no groups: {twins_counted(p)}")
+
+
+def match(p, tid, model):
+    """Claim a ticket, port its twin's source as its writer branch, then verify it under `model` and audit it."""
+    p.run("claim", tid, "--by", model)
+    port(p, tid)
+    r = p.run("verify", tid, "--model", model)
+    expect(r.returncode == 0, "the clean rebuild matches", r)
+
+
+def audit_and_integrate(p, tid):
+    r = p.run("audit", tid, "pass", "--auditor", "other")
+    expect(r.returncode == 0, "the audit passes", r)
+    p.git("merge", "-q", "--no-edit", f"w/{tid}")
+    r = p.run("integrate", tid)
+    expect(r.returncode == 0, "it integrates", r)
+
+
+def test_report_counts_a_match_by_port_and_not_a_writer_s(base):
+    p, _ = port_project(base)
+    expect(twins_counted(p) == (1, 2, 0), f"the donor's match is not a port: {twins_counted(p)}")
+    match(p, OPEN_TWIN, "twin-port")
+    expect(twins_counted(p) == (1, 2, 0), f"no match before the audit: {twins_counted(p)}")
+    audit_and_integrate(p, OPEN_TWIN)
+    expect(twins_counted(p) == (1, 1, 1), f"the port's match is counted: {twins_counted(p)}")
+    match(p, LATER_TWIN, "sonnet")
+    audit_and_integrate(p, LATER_TWIN)
+    expect(twins_counted(p) == (1, 0, 1), f"a writer's match is not: {twins_counted(p)}")
+
+
+def test_report_does_not_count_a_port_the_audit_refused_and_a_writer_then_matched(base):
+    p, _ = port_project(base)
+    match(p, OPEN_TWIN, "twin-port")
+    r = p.run("audit", OPEN_TWIN, "fail", "--auditor", "other")
+    expect(r.returncode == 0, "the audit refuses it", r)
+    r = p.run("release", OPEN_TWIN)
+    p.run("claim", OPEN_TWIN, "--by", "sonnet")
+    r = p.run("verify", OPEN_TWIN, "--model", "sonnet")
+    expect(r.returncode == 0, "the writer's branch matches", r)
+    audit_and_integrate(p, OPEN_TWIN)
+    expect(twins_counted(p) == (1, 1, 0), f"the match is the writer's: {twins_counted(p)}")
+
+
+def test_report_without_the_adapter_counts_the_byte_identical_twins(base):
+    p = twins_project(base, {0x401000: getter(0x500000), 0x401100: {"bytes": getter(0x500000), "status": "integrated"},
+                             0x401200: caller(0x402000), 0x401300: caller(0x402100)}, reference=False)
+    expect(twins_counted(p) == (1, 1, 0), f"equal bytes only: {twins_counted(p)}")
+    r = p.run("report")
+    expect(r.all.count("no reference adapter") == 1 and not ref_calls(p), "the absence is stated once", r)
+
+
+def test_report_prints_the_rest_when_the_twins_cannot_be_counted(base):
+    for d, (why, kw, drop) in each(base, [
+            ("exit 3", {"config": {"reference": '"{python}" -c "raise SystemExit(3)"'}}, False),
+            ("ENVIRONMENT: target", {"target": STORE}, False),
+            ("expected bytes", {}, True)]):
+        p = twins_project(d, TWIN_SET, **kw)
+        if drop:
+            (p.root / "expected" / "00401000.bin").unlink()
+        r = p.run("report")
+        expect(r.returncode == 0 and why in r.stderr, f"report should say why: {why}", r)
+        expect("twins:" not in r.stdout, "no count is better than a wrong one", r)
+        expect(report_line(r, "state:").split() == ["more"] and "tried:" in r.stdout, "the rest is printed", r)
 
 
 # ---- whole-binary link ----

@@ -214,7 +214,8 @@ Commands with detail link to their section below the table.
 
 - `inventory`, `disasm`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
 - `check`, `port`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
-- `next`, `twins`, `similar`, and `dossier` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
+- `next`, `twins`, `similar`, `dossier`, and `report` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
+  - `report` does not exit 6 when they fail: it leaves its [`twins:` line](#report) out and prints the rest.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `port`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -539,6 +540,13 @@ A `check` whose inputs are those of the earlier one builds nothing.
   - Otherwise it says `not due`.
   - The line gives those bytes and the milestone size.
   - It never says `due` when `link_unavailable` is set.
+- It prints one `twins:` line after the `milestone:` line: `<n> groups, <n> open with a matched twin, <n> matched by port`.
+  - The groups are those of [`twins`](#twins). A project with none reads zero.
+  - An open function with a matched twin is a ticket that is not `matched`, `integrated`, or `revalidated`, in a group where another is.
+  - A match by port is a ticket in one of those three statuses whose latest `bytes-match` record in `ledger/attempts.jsonl` has the model `twin-port`.
+  - A port that the audit refused, with a writer's match after it, is not one.
+  - Without a `reference` key it counts the byte-identical groups, and `report` says once on stderr that the reference adapter is absent.
+  - The line is left out, with the reason on stderr and the rest of `report` as it is, when an in-scope function has no expected bytes or the [twin index](#twins) cannot be built.
 - The milestone is `link_milestone` in `decomp.json`, mirrored in the contract's Tracking section.
 - It is a percentage of the in-scope bytes (`"10%"`) or a byte count (`65536`), used as given.
 - Without it, the milestone is 5% of the in-scope bytes with a floor of 16 KB (16384 B).
