@@ -1,8 +1,8 @@
 ## What it does
 
-`decomp-run` works decomp tickets until each function's source compiles to the original bytes, byte for byte, and is recorded as matched. The agent you talk to is the coordinator. It picks ready tickets, hands each one to a writer subagent, judges the result, and records what each match teaches.
+`decomp-run` works decomp tickets until each function's source compiles to the original bytes, byte for byte, and is recorded as matched. The agent you talk to is the coordinator. It picks ready tickets, ports solved source to the twins of matched functions, hands each other ticket to a writer subagent, judges the result, and records what each match teaches.
 
-The coordinator never writes reconstruction source, and no agent grades its own work. Three roles stay separate. **Writers** ([decomp-match](./decomp-match.md)) write source in their own worktrees. **The tool** (`tools/decomp.py`) builds, compares, and records, and is the only judge of bytes. **Auditors** read a writer's diff against the guardrails and nothing else. A writer's own "it matched" counts for nothing until the tool's clean build and the auditor both agree.
+The coordinator never writes reconstruction source, and no agent grades its own work. Three roles stay separate. **Writers** ([decomp-match](./decomp-match.md)) write source in their own worktrees. **The tool** (`tools/decomp.py`) builds, compares, and records, and is the only judge of bytes. **Auditors** read the diff of a writer, or of a port, against the guardrails and nothing else. A writer's own "it matched" counts for nothing until the tool's clean build and the auditor both agree.
 
 ## When to reach for it
 
@@ -28,12 +28,16 @@ You invoke this by typing `/decomp-run`, and the agent won't reach for it on its
 
 ## The loop
 
-Each pass checks the tool is current and the machine healthy, then does repairs first, then fills free writer slots:
+Each pass checks the tool is current and the machine healthy, then does repairs first, then ports open twins, then fills free writer slots:
 
 1. **Repair.** A ticket blocked on a missing or wrong shared declaration (a `reference-gap`) goes to one [decomp-reference](./decomp-reference.md) subagent at a time. A repair unblocks many tickets at once, so it goes ahead of new writers. The coordinator revalidates every existing match on the repair's branch itself, and any regression discards the repair.
-2. **Dispatch.** Writers take the smaller size tiers first. Within a tier, the ticket with the most open twins (functions that are the same code apart from their addresses) goes first, so an early match unlocks the most ports, then the smaller function. A ticket with a matched twin that `port` has not tried is held back from writers, since a port may settle it with no model, and it is offered once that port has failed. Each ticket's writer runs on the contract's model for its size tier. A ticket that makes no progress in differing bytes over the contract's attempt budget moves up to the next tier's model. A reference gap never escalates: it is a repair, not a harder problem.
-3. **Judge.** The tool's `verify` decides the bytes. When the writer's last attempt was a template round, the coordinator passes `--template-round`, so the attempt's evidence records the round's best candidate. A template round counts as one attempt, so it feeds escalation like any other. A byte match goes to an auditor, which sees only the diff and the guardrails, and only an audit pass merges.
-4. **Revalidate and link.** Every few integrations, the whole project is rebuilt to catch a match that a later change broke. When enough units have fully matched, the run links the whole binary from source plus raw blocks and reports the result. After each batch of integrations, the run runs `sync` whenever the contract enables GitHub, whatever a note says about `gh`. On a `sync` exit 6 it carries on, and the Finish report repeats the line `sync` printed.
+2. **Port.** A twin is a function that is the same code as another apart from its addresses. For each open ticket with a matched twin, the coordinator runs the tool's `port`, which copies the twin's source, renames what differs, builds it and compares the bytes. No model writes anything, and no subagent is started for a port. One claim per unit holds here too.
+   - A byte match goes through `verify` (with the model recorded as `twin-port`), the audit and integration, as a writer's does, so it counts on the same evidence.
+   - A port that differs leaves a note, and the ticket goes to a writer.
+   - A port that cannot name an address is a gap: the ticket is blocked for a repair, with the note.
+3. **Dispatch.** Writers take the smaller size tiers first. Within a tier, the ticket with the most open twins (functions that are the same code apart from their addresses) goes first, so an early match unlocks the most ports, then the smaller function. A ticket with a matched twin that `port` has not tried is held back from writers, since a port may settle it with no model, and it is offered once that port has failed. Each ticket's writer runs on the contract's model for its size tier. A ticket that makes no progress in differing bytes over the contract's attempt budget moves up to the next tier's model. A reference gap never escalates: it is a repair, not a harder problem.
+4. **Judge.** The tool's `verify` decides the bytes. When the writer's last attempt was a template round, the coordinator passes `--template-round`, so the attempt's evidence records the round's best candidate. A template round counts as one attempt, so it feeds escalation like any other. A byte match goes to an auditor, which sees only the diff and the guardrails, and only an audit pass merges.
+5. **Revalidate and link.** Every few integrations, the whole project is rebuilt to catch a match that a later change broke. When enough units have fully matched, the run links the whole binary from source plus raw blocks and reports the result. After each batch of integrations, the run runs `sync` whenever the contract enables GitHub, whatever a note says about `gh`. On a `sync` exit 6 it carries on, and the Finish report repeats the line `sync` printed.
 
 Failed attempts stay in the ticket notes, so the next writer never repeats an approach without new evidence.
 
@@ -78,7 +82,8 @@ The default: the repair subagent runs on the Standard model (Sonnet by default),
 ## It's working if
 
 - The coordinator's trace holds tool commands and subagent dispatches, and no source edits of its own.
-- Every merged ticket shows a `verify` result and a one-line audit verdict in its record.
+- Every merged ticket shows a `verify` result and a one-line audit verdict in its record, a ported one under the model `twin-port`.
+- Twins of a matched function are ported before any writer takes them.
 - Blocked tickets are repaired before new writers start, and a repair that breaks a match is thrown away.
 - `PATTERNS.md` grows by short lines, each naming the ticket that proved it.
 - The reply ends with the tool's `state:` line, the next input for that state, and a new-chat reminder.
