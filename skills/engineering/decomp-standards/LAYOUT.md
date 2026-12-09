@@ -635,6 +635,16 @@ A flag claim is evidence that a unit's flags are wrong: the writer's source equa
 - It prints one `gaps:` line: `<n> blocked at dispatch by the gap list`.
   - It counts the `blocked-reference` tickets whose latest `blocked-at-dispatch` or `unblocked` event is `blocked-at-dispatch`.
   - A gap a writer or `port` reported is not counted, and a reopened ticket leaves the count.
+- It prints flag-claim lines after the `gaps:` line, and none for a project with no open claim.
+  - A claim is open while its ticket is `blocked-contract`, under the ticket's latest `flag-claim` event.
+  - One `flag-claim:` line per unit with open claims: `flag-claim: <unit> | <alternate>: <tickets> | matched under own flags: <n>`, with one `<alternate>: <tickets>` part per alternate, in name order.
+  - `<n>` counts the unit's `matched`, `integrated` and `revalidated` tickets, which were built under the unit's own flags.
+  - A unit with claims and `<n>` above zero ends its line with `| SUSPECT-BOUNDARY`: a unit is one original source file and has one flag set, so the boundary is in doubt, not only the flags.
+  - One `FLAG-CLAIM:` line follows, naming the parked tickets and units and telling the user to run `/decomp-setup`.
+  - A parked ticket is never counted as matched.
+- The early warning is one `EARLY-WARNING:` line, printed when at least 10 TINY or SMALL attempts exist and none matched.
+  - When the contract lists alternates, the line says to test them first and names them, in the contract's order.
+  - With none listed, it reads as it always has.
 - It prints one `debt:` line: `steering <n>, pointer-arithmetic <n>, placeholder-name <n>, legacy <n> (<n> matched functions affected)`.
   - Each count is the number of matched tickets that carry that kind. The last number is the matched tickets that carry any.
   - It is computed at report time from the source of the integration branch, not from the ledger: a line removed there leaves the count and `DEBT.md` at the next `report`.

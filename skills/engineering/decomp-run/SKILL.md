@@ -32,7 +32,7 @@ Never skip a step because the contract, a ticket, or a memory says something abo
 
 Run `python tools/decomp.py doctor`. On exit 6, stop and show the user what it printed: the target, a host prerequisite, or a tool on this machine no longer equals the contract, and `/decomp-setup`'s provisioning step restores it. Note the edition it prints: on an edition with a `differs` list, `check` and `verify` exit 6 for those tickets, so `release` them and leave them for a machine with an edition that holds them unchanged. A `not usable here` line names a compiler this machine lacks: the same goes for the units built with it.
 
-Run `python tools/decomp.py report`. On `EARLY-WARNING`, stop and tell the user the contract's compiler or flags are suspect: they rerun `/decomp-setup`, which can start `decomp-identify` again. Read `OPEN.md`.
+Run `python tools/decomp.py report`. On `EARLY-WARNING`, stop and tell the user the contract's compiler or flags are suspect, and name the alternates the line lists as the first thing to test: they rerun `/decomp-setup`, which can start `decomp-identify` again. On a `FLAG-CLAIM` line, relay it with the `flag-claim:` lines above it, and tell the user to run `/decomp-setup`; a `SUSPECT-BOUNDARY` mark sends them to the unit revision of `decomp-spec-gen` first. Read `OPEN.md`.
 
 ### 2. Repair first
 

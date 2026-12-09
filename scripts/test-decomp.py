@@ -5057,6 +5057,86 @@ def test_flag_verify_parks_the_ticket_keeps_the_branch_and_records_no_match(base
         expect(r.returncode == 1 and f"{TID} is blocked-contract" in r.stderr, f"{args[0]} refuses a parked ticket", r)
 
 
+def report_of(p):
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    return p.run("report")
+
+
+def claim_lines_of(r):
+    return [l for l in r.stdout.splitlines() if l.startswith("flag-claim:")]
+
+
+def test_flag_report_prints_the_alternate_and_ticket_of_a_unit_with_claims_and_no_matches(base):
+    p, builds, held = claimed_branch(base)
+    verify_claim(p)
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | speed: {TID} | matched under own flags: 0"],
+           f"one line, no suspect mark: {claim_lines_of(r)}", r)
+    expect(sum(l.startswith("FLAG-CLAIM:") and "/decomp-setup" in l for l in r.stdout.splitlines()) == 1,
+           "one FLAG-CLAIM line names /decomp-setup", r)
+
+
+def test_flag_report_marks_a_suspect_boundary_and_counts_the_matches_under_own_flags(base):
+    p, builds, held = claimed_branch(base)
+    add_ticket(p, UNIT, "00401100", "SMALL", 37, "0x00401100", status="integrated")
+    add_ticket(p, UNIT, "00401200", "SMALL", 37, "0x00401200", status="matched")
+    verify_claim(p)
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | speed: {TID} | matched under own flags: 2 | SUSPECT-BOUNDARY"],
+           f"{claim_lines_of(r)}", r)
+    expect(report_line(r, "functions:").split()[0] == "2", "the parked ticket is not counted as matched", r)
+
+
+def test_flag_report_lists_claims_per_alternate_in_one_unit(base):
+    p, builds, held = claimed_branch(base)
+    verify_claim(p)
+    add_ticket(p, UNIT, "00401100", "SMALL", 37, "0x00401100", status="blocked-contract")
+    add_ticket(p, UNIT, "00401200", "SMALL", 37, "0x00401200", status="blocked-contract")
+    with (p.root / "ledger" / "events.jsonl").open("a") as f:
+        for key, alt in (("00401100", "size"), ("00401200", "speed")):
+            f.write(json.dumps({"unix": 1, "ticket": f"{UNIT}-{key}", "event": "flag-claim", "unit": UNIT,
+                                "alternate": alt, "source_sha256": "x", "evidence": "e", "attempt": 1}) + "\n")
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | size: {UNIT}-00401100 | speed: {TID}, {UNIT}-00401200"
+                                 " | matched under own flags: 0"], f"{claim_lines_of(r)}", r)
+
+
+def test_flag_report_prints_no_claim_line_without_an_open_claim(base):
+    for d, closed in each(base, [False, True]):
+        p, builds, held = claimed_branch(d)
+        if closed:
+            verify_claim(p)
+            p.write(f"tickets/{UNIT}/{TID}.md", ticket_text(TID, ADDRESS, SOURCE, "open"))  # the unit's flags changed
+        r = report_of(p)
+        expect("flag-claim" not in r.stdout.lower(), f"closed={closed}: no claim line", r)
+
+
+def seed_small_attempts(p, n):
+    (p.root / "ledger").mkdir(exist_ok=True)
+    with (p.root / "ledger" / "attempts.jsonl").open("a") as f:
+        for i in range(n):
+            f.write(json.dumps({"unix": 1 + i, "ticket": TID, "tier": "SMALL", "result": "differ", "category": "regalloc",
+                                "differ_bytes": 4}) + "\n")
+
+
+def test_flag_early_warning_names_the_alternates_when_the_contract_lists_any(base):
+    p, builds = claim_project(base)
+    seed_small_attempts(p, 10)
+    r = report_of(p)
+    line = [l for l in r.stdout.splitlines() if l.startswith("EARLY-WARNING:")]
+    expect(len(line) == 1 and "speed, size" in line[0] and "first" in line[0], f"{line}", r)
+
+
+def test_flag_early_warning_reads_as_before_when_the_contract_lists_none(base):
+    for d, value in each(base, [None, "None", []]):
+        p, builds = claim_project(d, value)
+        seed_small_attempts(p, 10)
+        r = report_of(p)
+        line = [l for l in r.stdout.splitlines() if l.startswith("EARLY-WARNING:")]
+        expect(line == ["EARLY-WARNING: 10 TINY/SMALL attempts, no match. Suspect the contract's compiler or flags; "
+                        "stop and tell the user to revisit /decomp-setup."], f"{value!r}: {line}", r)
+
+
 def test_flag_verify_records_no_claim_when_the_clean_tree_differs_under_the_alternate(base):
     for d, (alternate, source, want) in each(base, [("size", FLAGGED, ["-", "size"]),
                                                     ("speed", MARK + "SYNTAX_ERROR /* FLAGS speed */\n", ["-"])]):
