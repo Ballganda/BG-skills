@@ -191,7 +191,7 @@ Commands with detail link to their section below the table.
 | `port` | List each ready ticket that has a matched twin not yet tried. See [port](#port) |
 | `dossier <id> [--gaps]` | Print what the tool knows about one ticket, or only its unresolved references. See [dossier](#dossier) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
-| `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
+| `next [--n N] [--first ID --reason TEXT]` | List ready tickets: by tier, most open twins first, then smallest. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
 | `check <id> [--category <c>] [--force]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
 | `search <id> <template file>` | One template round: try every candidate of a template, report the closest. See [search](#search) |
@@ -213,7 +213,7 @@ Commands with detail link to their section below the table.
 
 - `inventory`, `disasm`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
 - `check`, `port`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
-- `twins`, `similar`, and `dossier` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
+- `next`, `twins`, `similar`, and `dossier` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
 - `check`, `port`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
@@ -377,8 +377,16 @@ Commands with detail link to their section below the table.
 
 ### next
 
-- It lists ready tickets smallest first: tier, then size, then address.
-- `--first` lists that ready ticket first and records an `out-of-order` event.
+- It lists ready tickets by tier, then open [twins](#twins) (most first), then size, then address, one ticket per unit.
+  - A ticket's open twins are the other members of its group that are not `matched`, `integrated` or `revalidated`.
+- **A ticket awaiting a port is not listed.** It has a donor not yet tried, as [`port`](#port) with no id lists it, so a writer is not sent to what a port may settle.
+  - It is listed once that port was tried and failed.
+  - The donors' sources are read from the current checkout, so run `next` from the integration checkout.
+- With no twin groups the order is tier, then size, then address, and no ticket is held.
+  - Where an in-scope function has no expected bytes, `next` says so on stderr and uses that order.
+- It builds the [twin index](#twins) when it is missing or out of date.
+  - Without a `reference` key it says once on stderr that the reference adapter is absent.
+- `--first` lists that ready ticket first and records an `out-of-order` event. It is refused for a ticket awaiting a port.
 
 ### claim and release
 
