@@ -4890,6 +4890,140 @@ def test_flag_contract_without_alternates_checks_as_before(base):
         expect(not (p.root / ".decomp" / "claim").exists(), f"{value!r}: no checkpoint")
 
 
+def claimed_branch(base, source=FLAGGED, **kw):
+    """A claim project whose one ticket is claimed, with the writer's branch holding `source`.
+    Returns (project, the builds so far, the sha256 of the source the branch holds)."""
+    p, builds = claim_project(base, **kw)
+    p.branch(f"w/{TID}", {SOURCE: source + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0, "claim should pass", r)
+    held = subprocess.run(["git", "show", f"w/{TID}:{SOURCE}"], cwd=p.root, capture_output=True).stdout
+    return p, builds, sha(held)
+
+
+def verify_claim(p, alternate="speed"):
+    """Run `verify` as the coordinator does on a reported flag claim. Returns (the run, its JSON line or None)."""
+    r = p.run("verify", TID, "--model", "m", "--category", "optimization", "--alternate", alternate)
+    line = r.stdout.splitlines()[:1]
+    return r, json.loads(line[0]) if line and line[0].startswith("{") else None
+
+
+def flag_claims(p):
+    return [e for e in events(p) if e["event"] == "flag-claim"]
+
+
+def test_flag_verify_confirms_the_claim_in_a_clean_tree_and_records_the_event(base):
+    p, builds, held = claimed_branch(base)
+    r, out = verify_claim(p)
+    expect(r.returncode == 4 and (out["result"], out["differ_bytes"], out["flag_claim"]) == ("differ", 2, "speed"),
+           "the result is the contract's build's, and the claim names the alternate", r)
+    expect(builds() == ["-", "speed"], f"one build under the contract's flags and one under the alternate: {builds()}")
+    got = flag_claims(p)
+    expect(len(got) == 1, f"one flag-claim event: {events(p)}", r)
+    expect((got[0]["ticket"], got[0]["unit"], got[0]["alternate"], got[0]["source_sha256"]) == (TID, UNIT, "speed", held),
+           f"the event names the ticket, unit, alternate and source: {got[0]}")
+    evidence = p.root / got[0]["evidence"]
+    expect(evidence.read_text() == "built under speed\n", f"the evidence is the alternate's diff report: {got[0]}")
+    attempts = p.lines("attempts.jsonl")
+    expect(len(attempts) == 1 and (attempts[0]["result"], attempts[0]["differ_bytes"], attempts[0]["flag_claim"])
+           == ("differ", 2, "speed"), f"the attempt is a difference that carries the claim: {attempts}")
+    expect((p.root / attempts[0]["evidence"]).read_text() == "built under the contract's flags\n",
+           "the attempt's evidence stays the contract's build's")
+    expect(p.temp_left() == [], f"no temp folder is left: {p.temp_left()}")
+
+
+def test_flag_verify_parks_the_ticket_keeps_the_branch_and_records_no_match(base):
+    p, builds, held = claimed_branch(base)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract" and p.status() == "blocked-contract", "the ticket is parked", r)
+    expect(p.git("rev-parse", "--verify", f"w/{TID}").strip(), "the writer's branch is kept")
+    expect(p.lines("matches.jsonl") == [], f"no match is recorded: {p.lines('matches.jsonl')}")
+    expect(p.claims() == {} and not p.lock_file(f"unit-{UNIT}").exists(), "the parked ticket holds no claim")
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    report = p.run("report")
+    expect(report_line(report, "bytes:").split()[0] == "0" and report_line(report, "functions:").split()[0] == "0",
+           "a parked ticket is counted as matched nowhere", report)
+    expect(report_line(report, "credit:").strip() == "none" and report_line(report, "state:").strip() == "stuck",
+           "it earns no credit and is no ready work", report)
+    for args in (["audit", TID, "pass", "--auditor", "a1"], ["integrate", TID], ["claim", TID, "--by", "w2"]):
+        r = p.run(*args)
+        expect(r.returncode == 1 and f"{TID} is blocked-contract" in r.stderr, f"{args[0]} refuses a parked ticket", r)
+
+
+def test_flag_verify_records_no_claim_when_the_clean_tree_differs_under_the_alternate(base):
+    for d, (alternate, source, want) in each(base, [("size", FLAGGED, ["-", "size"]),
+                                                    ("speed", MARK + "SYNTAX_ERROR /* FLAGS speed */\n", ["-"])]):
+        p, builds, held = claimed_branch(d, source=source)
+        r, out = verify_claim(p, alternate)
+        expect(r.returncode == 4 and out["flag_claim"] is None and "status" not in out, f"{alternate}: no claim", r)
+        expect(builds() == want, f"{alternate}: {builds()}")
+        expect(flag_claims(p) == [] and p.status() == "claimed", f"{alternate}: nothing is recorded as a claim", r)
+        attempts = p.lines("attempts.jsonl")
+        expect(len(attempts) == 1 and set(attempts[0]) == ATTEMPT_FIELDS and attempts[0]["result"] != "bytes-match",
+               f"{alternate}: the attempt is judged as an ordinary one: {attempts}")
+        expect(sorted(x.name for x in (p.root / "ledger" / "evidence").iterdir()) == [f"{TID}-a001.txt"],
+               f"{alternate}: no evidence of a claim is kept")
+
+
+def test_flag_verify_that_matches_under_the_contracts_flags_is_an_ordinary_match(base):
+    p, builds, held = claimed_branch(base, source=CLEAN + "/* FLAGS speed */\n")
+    r, out = verify_claim(p)
+    expect(r.returncode == 0 and out["result"] == "bytes-match" and out["flag_claim"] is None, "an ordinary match", r)
+    expect(builds() == ["-"] and flag_claims(p) == [] and p.status() == "bytes-match",
+           f"no build under the alternate and no claim: {builds()}")
+    expect(set(p.lines("attempts.jsonl")[0]) == ATTEMPT_FIELDS, "the attempt's fields are as before")
+
+
+def test_flag_verify_refuses_an_alternate_the_contract_does_not_list(base):
+    for d, (value, name) in each(base, [(("speed", "size"), "fast"), (None, "speed"), ("None", "speed")]):
+        p, builds, held = claimed_branch(d, alternates=value)
+        r, out = verify_claim(p, name)
+        expect(r.returncode == 1 and out is None and f"`{name}`" in r.stderr, f"{value}: verify refuses {name}", r)
+        expect(builds() == [] and not (p.root / "ledger").exists() and p.status() == "claimed",
+               f"{value}: nothing is built or recorded: {builds()}")
+
+
+def test_flag_verify_stops_on_an_alternate_whose_compiler_is_not_usable_here(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p, builds, held = claimed_branch(base, alternates=[other], config={"compiler": "compiler"},
+                                     manifest=two_compilers(), installed=("compiler",))
+    r, out = verify_claim(p, "next")
+    expect(r.returncode == ENV_EXIT and out is None and "compiler2" in r.stderr, "exit 6 names the compiler", r)
+    expect(builds() == [] and not (p.root / "ledger").exists() and p.status() == "claimed", "nothing is recorded")
+
+
+def test_flag_verify_keeps_the_guardrails_ahead_of_any_build_under_the_alternate(base):
+    p, builds = claim_project(base, status="claimed")
+    p.branch(f"w/{TID}", {SOURCE: FLAGGED + "/* w */\n", "symbols.json": '{"f": "0x00401000"}\n'})
+    r, out = verify_claim(p)
+    expect(r.returncode == 4 and out["result"] == "guardrail" and out["flag_claim"] is None, "the guardrail stands", r)
+    expect(builds() == [] and flag_claims(p) == [] and p.status() == "claimed", f"no build, no claim: {builds()}")
+    p, builds, held = claimed_branch(sub(base, "asm"), source=MARK + "__asm { nop } /* FLAGS speed */\n")
+    r, out = verify_claim(p)
+    expect(out["result"] == "guardrail" and builds() == [] and flag_claims(p) == [],
+           f"a source the scan refuses is never built under an alternate: {builds()}", r)
+
+
+def test_flag_next_omits_a_parked_ticket_and_offers_its_unit_to_one_writer(base):
+    second, third = f"{UNIT}-00402000", f"{UNIT}-00403000"
+    p, builds = claim_project(base)
+    for tid, address in ((second, "0x00402000"), (third, "0x00403000")):
+        p.write(f"tickets/{UNIT}/{tid}.md", ticket_text(tid, address, SOURCE, "open"))
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "more tickets")
+    p.branch(f"w/{TID}", {SOURCE: FLAGGED + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0 and listed(p.run("next", "--n", "5")) == [], "the unit is held while the writer works", r)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract", "the ticket is parked", r)
+    r = p.run("next", "--n", "5")
+    expect(listed(r) == [second], "next omits the parked ticket and offers one other ticket of its unit", r)
+    r = p.run("next", "--n", "5", "--first", TID, "--reason", "the user asked")
+    expect(r.returncode == 1 and "not a ready ticket" in r.stderr, "a parked ticket is never put first", r)
+    r = p.run("claim", second, "--by", "w2")
+    expect(r.returncode == 0 and listed(p.run("next", "--n", "5")) == [], "one writer per unit still holds", r)
+
+
 def test_a_search_round_adds_one_attempt_to_the_trail(base):
     p = search_project(base)
     r, out = search(p, NEVER)

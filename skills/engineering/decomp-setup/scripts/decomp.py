@@ -46,7 +46,7 @@ READY = ("open", "regressed")  # work a writer may claim
 REGRESSABLE = tuple(sorted(MATCHED)) + ("regressed",)  # statuses a regress leaves, in `revalidate` and the lifecycle
 BUSY = ("claimed", "bytes-match", "matched")  # a writer holds the unit
 FINISHED = ("integrated", "revalidated")  # merged into the integration branch
-STATUSES = {"open", "claimed", "blocked-reference", "bytes-match"} | MATCHED | {"regressed"}
+STATUSES = {"open", "claimed", "blocked-reference", "blocked-contract", "bytes-match"} | MATCHED | {"regressed"}
 CATEGORIES = {
     "build-fail", "reference-gap", "signedness", "width", "operator", "control-flow",
     "statement-order", "expression-shape", "register-allocation", "stack-layout",
@@ -881,6 +881,13 @@ def event_unblocked(tid):
     append("events.jsonl", {"unix": now(), "ticket": tid, "event": "unblocked"})
 
 
+def event_flag_claim(t, alternate, source_sha256, evidence, attempt):
+    """A flag claim that `verify` confirmed in a clean tree: evidence about the unit's flags, never a match."""
+    append("events.jsonl", {"unix": now(), "ticket": t["id"], "event": "flag-claim", "unit": t["unit"],
+                            "alternate": alternate, "source_sha256": source_sha256, "evidence": evidence,
+                            "attempt": attempt})
+
+
 def blocked_at_dispatch(tickets):
     """The tickets the gap list is blocking now: blocked, and not reopened since the gap list blocked them."""
     last = {e["ticket"]: e["event"] for e in records("events.jsonl")
@@ -915,6 +922,7 @@ EVENTS = {  # event: its Move
     "release": Move(("claimed",), "open", UNCLAIMED),
     "block": Move(("claimed",), "blocked-reference", UNCLAIMED),
     "unblock": Move(("blocked-reference",), "open", {}),
+    "park": Move(("claimed",), "blocked-contract", UNCLAIMED),
     "bytes-match": Move(("claimed",), "bytes-match", {}),
     "audit-pass": Move(("bytes-match",), "matched", {}),
     "audit-fail": Move(("bytes-match",), "claimed", {}),
@@ -953,6 +961,7 @@ RECORDS = {  # event: what the move writes to the ledger
     "audit-fail": record_audit_fail,
     "block": lambda t, gap_list=False: gap_list and event_blocked_at_dispatch(t["id"]),
     "unblock": lambda t: event_unblocked(t["id"]),
+    "park": event_flag_claim,
     "integrate": lambda t: event_integrated(t["id"]),
     "revalidate-pass": lambda t: event_revalidated(t["id"]),
     "regress": lambda t: event_regressed(t["id"]),
@@ -2355,6 +2364,22 @@ def alternate_fields(environment, t, compiler, fingerprint, result, asked):
     return fields, built
 
 
+def clean_tree_claim(environment, t, compiler, tree, name, aid):
+    """Build t's unit in the clean tree under the alternate `name`, and compare: `verify` confirming a flag claim.
+
+    Returns the diff report kept as the claim's evidence, or None, with nothing kept, when that build fails
+    or differs. The source has passed the guardrail scan by now: only a `differ` reaches this.
+    """
+    evidence = ledger(f"evidence/{aid}.{name}.txt")
+    with temp_folder("obj") as objdir:
+        obj, failure = build_unit(environment, t, compiler, tree, t["source"], objdir, str(evidence), alternate=name)
+        if not failure and diff_unit(environment, t, compiler, tree, t["source"], obj, str(evidence))[0] == "bytes-match":
+            evidence.touch()
+            return evidence
+    evidence.unlink(missing_ok=True)
+    return None
+
+
 def print_check(t, result, differ_bytes, report, debt, **more):
     """The one JSON line of `check`, with the gate as the trail has it now, then the line of a flag claim."""
     is_open, reason = gate(t)
@@ -2404,7 +2429,15 @@ def cmd_check(a):
 def cmd_verify(a):
     frozen_check()
     t, _ = read_ticket(a.id)
-    environment, compiler = prepare(t, full=True, judge=False)
+    compiler = own = compiler_for(t["unit"])
+    if a.alternate:  # the alternate a writer's flag claim names: it comes from the contract or not at all
+        listed = alternates()
+        if a.alternate not in listed:
+            die(f"verify --alternate: `{a.alternate}` is not one of the contract's alternates "
+                f"({', '.join(listed) or 'it lists none'}); nothing was built or recorded")
+        own = listed[a.alternate].get("compiler") or compiler
+        stop_if_unlisted(own, f"alternate `{a.alternate}`", "an alternate is built only with its own compiler")
+    environment = doctor(full=True, need=tools_needed([compiler, own]))
     refuse_unless(t, "bytes-match")
     if a.category == "none":  # a writer that matched reports no category
         a.category = None
@@ -2420,7 +2453,7 @@ def cmd_verify(a):
     rec = {"id": aid, "ticket": a.id, "unix": stamp, "model": a.model, "tier": t["tier"],
            "category": a.category or "", "differ_bytes": None, "evidence": evidence.relative_to(ROOT).as_posix()}
     outside = [p for p in changed if p != t["source"]]
-    debt = []
+    debt, claim = [], None
     if outside:
         result, n, log = "guardrail", None, f"branch touches guarded paths: {outside}"
         swept = [q for q in outside if q.startswith(("tickets/", "ledger/"))]
@@ -2434,6 +2467,10 @@ def cmd_verify(a):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src)
             result, n, log = build_and_diff(environment, t, compiler, tree, str(evidence), debt)
+            if a.alternate and result == "differ":
+                claim = clean_tree_claim(environment, t, own, tree, a.alternate, aid)
+    if claim:  # the attempt stays a difference: a flag claim is never a match
+        rec["flag_claim"] = a.alternate
     rec.update(result=result, differ_bytes=n, source_sha256=sha(src),
                debt=dict(collections.Counter(d["kind"] for d in debt)))
     if result == "bytes-match":
@@ -2447,9 +2484,15 @@ def cmd_verify(a):
         with evidence.open("a", encoding="utf-8", newline="\n") as f:
             f.write(ROUND_EVIDENCE + json.dumps(template_round, sort_keys=True) + "\n")
     append("attempts.jsonl", rec)
+    out = {"attempt": aid, "result": result, "differ_bytes": n}
+    if a.alternate:
+        out["flag_claim"] = a.alternate if claim else None
     if result == "bytes-match":
         move(a.id, "bytes-match")
-    print(json.dumps({"attempt": aid, "result": result, "differ_bytes": n}))
+    elif claim:  # parked until the contract names the unit's flags; the writer's branch is left as it is
+        out["status"] = move(a.id, "park", alternate=a.alternate, source_sha256=rec["source_sha256"],
+                             evidence=claim.relative_to(ROOT).as_posix(), attempt=aid)
+    print(json.dumps(out))
     sys.exit(0 if result == "bytes-match" else 4)
 
 
@@ -2912,10 +2955,10 @@ def milestone_line(ts):
 
 
 def project_state(ts):
-    """finished, stuck or more. Regressed and blocked-reference tickets are not ready work here."""
+    """finished, stuck or more. Regressed, blocked-reference and blocked-contract tickets are not ready work here."""
     if ts and all(t["status"] == "revalidated" for t in ts):
         return "finished"
-    if any(t["status"] not in ("regressed", "blocked-reference", "revalidated") for t in ts):
+    if any(t["status"] not in ("regressed", "blocked-reference", "blocked-contract", "revalidated") for t in ts):
         return "more"
     return "stuck"
 
@@ -7444,6 +7487,7 @@ def main():
     x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
     x.add_argument("--category"); x.add_argument("--branch"); x.add_argument("--template-round", action="store_true")
+    x.add_argument("--alternate")
     x.set_defaults(f=cmd_verify)
     x = s.add_parser("audit"); x.add_argument("id"); x.add_argument("verdict", choices=["pass", "fail"])
     x.add_argument("--auditor", required=True); x.add_argument("--note"); x.add_argument("--branch"); x.set_defaults(f=cmd_audit)
