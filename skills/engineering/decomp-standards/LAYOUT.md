@@ -1313,7 +1313,10 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - `size` follows the tier rule.
 - **build** (`{source}`, `{unit}`, `{obj}`, `{compiler}`, `{alternate}`): compiles one unit with the contract's compiler and flags.
   - `{compiler}` is the tool name from `toolchain.json` that builds this unit: `decomp.json`'s `compiler`, or the unit's entry in `unit_compilers`.
-  - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets). Empty: build with the contract's flags, as without the placeholder. A name: build with that set's flags in place of the unit's, and with `{compiler}`, which is then the set's compiler where it names one. A set with no `flags` keeps the unit's.
+  - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
+  - Empty: build with the contract's flags, as without the placeholder.
+  - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
+  - Under a name, `{compiler}` is the set's compiler where it names one.
   - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.
 - **build_batch** (optional; `{sources}`, `{objdir}`, `{unit}`, `{compiler}`): compiles several candidates of one unit in one compiler call, with the same compiler and flags as `build`.
