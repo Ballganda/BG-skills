@@ -33,6 +33,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - It holds `link_milestone` (see [report](#report)).
 - It holds `link_unavailable` when the target cannot be linked whole.
 - It may hold the three [pattern lists](#pattern-lists).
+- It may hold `alternates`, the contract's [alternate flag sets](#alternate-flag-sets).
 
 #### Pattern lists
 
@@ -43,6 +44,17 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - Each is a list of `{"pattern": "<regex>", "reason": "<why>"}`.
 - A list that is absent or empty switches its rule off.
 - Every command stops, naming the list and the entry, when a value is not a list, or an entry has no valid regex or no reason. Only the start of `revalidate --candidate` goes on, so that a candidate can repair a bad entry: the candidate's own copy still stops on one.
+
+#### Alternate flag sets
+
+- One optional key, `alternates`, mirroring the contract's Toolchain section: the flag sets the evidence left plausible. Every entry comes from the contract. The tool has none of its own.
+- It is `"None"` or a list of `{"name": "<name>", "flags": "<flags>", "compiler": "<tool name>", "evidence": "<why>"}`.
+  - `name` is unique, made of letters, digits, `.`, `_` and `-`.
+  - An entry has `flags` (the whole compiler flag set), `compiler` (another provisioned compiler), or both.
+- An absent key, an empty list, and `"None"` are the same: nothing is built under any alternate.
+- Every command stops, naming the entry, when one has no usable name, neither flags nor a compiler, or no evidence. Only the start of `revalidate --candidate` goes on, as for a pattern list.
+- A compiler that only an alternate names is needed only to build under that alternate.
+- No unit is built or matched under an alternate. `check`, `verify`, and `search` use the contract's flags.
 
 ### toolchain.json
 
@@ -186,6 +198,7 @@ Commands with detail link to their section below the table.
 | `provision [--tool <name>] [--force]` | Download each tool that has a source, verify it, unpack it. See [provision](#provision) |
 | `inventory [--redo]` | Run the `inventory` adapter, after the full `doctor` checks. See [inventory](#inventory) |
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
+| `alternates <id>` | Build one function under each alternate flag set, to prove the `build` adapter honours the name. See [alternates](#alternates) |
 | `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
 | `twins [<id>]` | List the groups of twin functions, or one ticket's group. See [twins](#twins) |
 | `port <id>` | Write a matched twin's source to an open twin's writer branch, then build and compare it. See [port](#port) |
@@ -212,8 +225,8 @@ Commands with detail link to their section below the table.
 
 ### Machine checks and exit 6
 
-- `inventory`, `disasm`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
-- `check`, `port`, `search`, `disasm`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `inventory`, `disasm`, `alternates`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
+- `check`, `port`, `search`, `disasm`, `alternates`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
 - `next`, `twins`, `similar`, `dossier`, and `report` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
   - `report` does not exit 6 when they fail: it leaves its [`twins:` line](#report) out and prints the rest.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
@@ -238,7 +251,7 @@ Commands with detail link to their section below the table.
 - It is for the skill upgrade.
 - It reads `DECOMP.md` and prints the `decomp.json` keys its lines give, as one JSON line (`template_search`, `fakematch`).
 - An old "Permuter:" line is read as the "Template search:" line.
-- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`). No contract line is read for one, so it is never part of the JSON.
+- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`, `alternates`). No contract line is read for one, so it is never part of the JSON.
 - Markdown emphasis on a bullet's name or value (bold, italic, backticks) is ignored.
 - It stops when a line is missing or unclear.
 
@@ -259,6 +272,15 @@ Commands with detail link to their section below the table.
 
 - It prints the original function's disassembly.
 - It runs the `disasm` adapter with the ticket's expected file and address.
+
+### alternates
+
+- It builds the unit of ticket `<id>`, in the current worktree, once under each [alternate flag set](#alternate-flag-sets), in the contract's order. The pipeline check runs it on its stub's ticket.
+- An alternate's compiler is the one its entry names, else the unit's.
+- Nothing is compared or recorded, and the objects are thrown away.
+- It exits 1, naming the alternate, when the build fails, when the [build adapter](#adapters) does not answer with that name, or when it answers with other flags than the entry's.
+- It exits 6, building nothing, when an alternate's compiler is not usable on this machine.
+- With no alternates it says so, builds nothing, and exits 0.
 
 ### refs
 
@@ -1285,7 +1307,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `refs`, `twins`, `similar`, `dossier`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `alternates`, `refs`, `twins`, `similar`, `dossier`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.
@@ -1300,8 +1322,13 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - A function may add `expected` (its expected file, when not `expected/<key>.bin`).
   - `scope` is `in`, `library`, `compiler`, `asm-origin`, or `excluded`.
   - `size` follows the tier rule.
-- **build** (`{source}`, `{unit}`, `{obj}`, `{compiler}`): compiles one unit with the contract's compiler and flags.
+- **build** (`{source}`, `{unit}`, `{obj}`, `{compiler}`, `{alternate}`): compiles one unit with the contract's compiler and flags.
   - `{compiler}` is the tool name from `toolchain.json` that builds this unit: `decomp.json`'s `compiler`, or the unit's entry in `unit_compilers`.
+  - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
+  - Empty: build with the contract's flags, as without the placeholder.
+  - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
+  - Under a name, `{compiler}` is the set's compiler where it names one.
+  - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.
 - **build_batch** (optional; `{sources}`, `{objdir}`, `{unit}`, `{compiler}`): compiles several candidates of one unit in one compiler call, with the same compiler and flags as `build`.
   - `{sources}` is the candidates' paths, each in double quotes, separated by spaces.

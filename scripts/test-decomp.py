@@ -1543,6 +1543,114 @@ def test_revalidate_stops_before_measuring_any_unit_when_a_later_units_compiler_
     expect(p.statuses() == {"integrated": 2}, "no status should change", r)
 
 
+# ---------- alternate flag sets ----------
+
+# The fake build adapter that honours an alternate's name. It logs each call as `compiler name`, and for
+# a name it knows it builds with that set and says so. A name listed in .decomp/ignores it ignores.
+ALT_BUILD_ADAPTER = '''import json, os, sys
+source, obj, compiler, name = sys.argv[1:]
+open(".decomp/builds.log", "a").write(f"{compiler} {name or '-'}\\n")
+if os.path.exists(".decomp/ignores") and name in open(".decomp/ignores").read().split():
+    name = ""
+sets = {e.get("name"): e for e in json.load(open("decomp.json")).get("alternates", []) if isinstance(e, dict)}
+open(obj, "w").write(open(source).read() + f"\\ncompiler={compiler}\\nalternate={name}\\n")
+if name:
+    print(json.dumps({"alternate": name, "flags": sets[name].get("flags")}))
+'''
+ALT_BUILD = '"{python}" "{tools}/fake_build.py" "{source}" "{obj}" "{compiler}" "{alternate}"'
+
+
+def flag_set(name, flags="-two", **more):
+    return dict({"name": name, "flags": flags, "evidence": "runner-up in the identification"}, **more)
+
+
+def alternates_project(base, alternates=None, config=None, **kw):
+    cfg = {"compiler": "compiler", "build": ALT_BUILD}
+    if alternates is not None:
+        cfg["alternates"] = alternates
+    return Project(base, config=dict(cfg, **(config or {})), files={"tools/fake_build.py": ALT_BUILD_ADAPTER}, **kw)
+
+
+def alt_builds(p):
+    log = p.root / ".decomp" / "builds.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_alternates_check_builds_the_known_function_once_under_each_name(base):
+    p = alternates_project(base, [flag_set("speed"), flag_set("size", "-small")])
+    r = p.run("alternates", TID)
+    expect(r.returncode == 0, "an adapter that honours both names should pass", r)
+    expect(alt_builds(p) == ["compiler speed", "compiler size"], f"one build under each name: {alt_builds(p)}", r)
+    expect(not (p.root / "ledger").exists(), "the pipeline check records nothing", r)
+
+
+def test_alternates_check_fails_naming_the_alternate_the_adapter_ignores(base):
+    p = alternates_project(base, [flag_set("speed"), flag_set("size", "-small")])
+    p.write(".decomp/ignores", "size\n")
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`size`" in r.stderr and "`speed`" not in r.stderr, "only `size` is ignored", r)
+    p = alternates_project(sub(base, "b"), [flag_set("speed")], config={"build": BUILD})
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`speed`" in r.stderr, "an adapter with no name argument ignores every name", r)
+
+
+def test_alternates_check_fails_when_the_adapter_builds_other_flags_than_the_contracts(base):
+    p = alternates_project(base, [flag_set("speed")])
+    p.write("tools/fake_build.py", ALT_BUILD_ADAPTER.replace('sets[name].get("flags")', '"-own"'))
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`speed`" in r.stderr and "-own" in r.stderr, "the flags differ", r)
+
+
+def test_alternates_naming_another_compiler_build_with_it(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p = alternates_project(base, [other, flag_set("speed")], manifest=two_compilers(),
+                           installed=("compiler", "compiler2"))
+    r = p.run("alternates", TID)
+    expect(r.returncode == 0, "both alternates should build", r)
+    expect(alt_builds(p) == ["compiler2 next", "compiler speed"], f"wrong compilers: {alt_builds(p)}", r)
+
+
+def test_alternates_unprovisioned_compiler_stops_only_the_alternates_check(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p = alternates_project(base, [flag_set("speed"), other], manifest=two_compilers(), installed=("compiler",))
+    r = p.run("alternates", TID)
+    expect(r.returncode == ENV_EXIT and "compiler2" in r.stderr and not alt_builds(p), "exit 6, no build", r)
+    expect_match(p)
+    p = alternates_project(sub(base, "ghost"), [dict(other, compiler="ghost")])
+    r = p.run("alternates", TID)
+    expect(r.returncode == ENV_EXIT and "ghost" in r.stderr and "`next`" in r.stderr, "not in the manifest", r)
+
+
+def test_alternates_bad_entry_is_rejected_naming_the_entry(base):
+    bad = [{"flags": "-two", "evidence": "e"}, flag_set("speed", evidence=" "), {"name": "bare", "evidence": "e"},
+           flag_set("two words"), flag_set("fine"), "speed"]
+    for d, e in each(base, bad):
+        p = alternates_project(d, [flag_set("fine"), e])
+        r = p.run("check", TID)
+        expect(r.returncode == 1 and "`alternates` entry 2" in r.stderr and json.dumps(e) in r.stderr
+               and not alt_builds(p), f"{e!r} should be rejected by name", r)
+    r = alternates_project(sub(base, "shape"), "speed").run("check", TID)
+    expect(r.returncode == 1 and "`alternates`" in r.stderr and "list" in r.stderr, "not a list", r)
+
+
+def test_alternates_none_empty_or_absent_build_under_no_name(base):
+    for d, value in each(base, [None, "None", []]):
+        p = alternates_project(d, value)
+        r = p.run("alternates", TID)
+        expect(r.returncode == 0 and "no alternates" in r.stdout and not alt_builds(p), f"{value!r}: no build", r)
+        expect_match(p)
+        expect(alt_builds(p) == ["compiler -"], f"{value!r}: only the contract's build: {alt_builds(p)}")
+
+
+def test_alternates_are_listed_by_contract_keys_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "no value is printed for the list", r)
+    expect("optional key `alternates`" in r.stderr, "alternates should be listed as optional", r)
+
+
 def test_check_and_verify_stop_on_the_edition_after_a_cached_doctor(base):
     p = Project(base, manifest=editions_manifest(), target=STORE, status="claimed")
     p.branch(f"w/{TID}", {SOURCE: CLEAN + "/* w */\n"})

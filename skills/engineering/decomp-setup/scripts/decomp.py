@@ -557,17 +557,23 @@ def compiler_for(unit):
     Stops with the environment exit when toolchain.json has no such tool for this host.
     """
     name = compiler_name(unit)
-    tc = toolchain()
-    if name and name not in {t["name"] for t in tc["tools"]}:
-        where = f"lists only for another host than this one ({sys.platform})" if name in tc["elsewhere"] else "does not list"
-        print(f"ENVIRONMENT: unit {unit} is built with '{name}', which toolchain.json {where}", file=sys.stderr)
-        die("nothing was built or recorded; a unit is never built with another compiler than its own.", ENV_EXIT)
+    stop_if_unlisted(name, f"unit {unit}", "a unit is never built with another compiler than its own")
     return name
 
 
+def stop_if_unlisted(name, built, rule):
+    """Stop with the environment exit when toolchain.json has no tool `name` for this host. An empty name passes."""
+    tc = toolchain()
+    if name and name not in {t["name"] for t in tc["tools"]}:
+        where = f"lists only for another host than this one ({sys.platform})" if name in tc["elsewhere"] else "does not list"
+        print(f"ENVIRONMENT: {built} is built with '{name}', which toolchain.json {where}", file=sys.stderr)
+        die(f"nothing was built or recorded; {rule}.", ENV_EXIT)
+
+
 def tools_needed(compilers):
-    """Every tool but the compilers outside these ones (each from compiler_for)."""
+    """Every tool but the compilers outside these ones (each from compiler_for or an alternate)."""
     every = {CFG.get("compiler", "")} | set(CFG.get("unit_compilers", {}).values())
+    every |= {e["compiler"] for e in alternates().values() if e.get("compiler")}
     return {t["name"] for t in toolchain()["tools"]} - (every - set(compilers))
 
 
@@ -648,7 +654,45 @@ OPTIONAL_KEYS = {  # decomp.json keys a project may leave out, and then behaves 
     "leftover_patterns": "identifiers to refuse; the user decides each entry",
     "comment_ban_patterns": "comments to refuse; the user decides each entry",
     "placeholder_patterns": "names counted as debt; the user decides each entry",
+    "alternates": "other flag sets the evidence left plausible; the user decides each entry",
 }
+
+
+ALTERNATE_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")  # it goes into a command line as written
+
+
+def alternates():
+    """The contract's alternate flag sets as {name: entry}, in its order. Empty when decomp.json has no list,
+    or holds "None".
+
+    Stops, naming the entry, on one without a usable name of its own, its flags or compiler, or its evidence.
+    """
+    entries = CFG.get("alternates", "None")
+    if entries == "None":
+        return {}
+    shape = '{"name": "<name>", "flags": "<flags>" and/or "compiler": "<tool>", "evidence": "<why>"}'
+    if not isinstance(entries, list):
+        die(f'decomp.json `alternates` must be "None" or a list of {shape}')
+    found = {}
+    for i, e in enumerate(entries, 1):
+        def reject(why):
+            die(f"decomp.json `alternates` entry {i} {json.dumps(e)}: {why}")
+
+        if not isinstance(e, dict):
+            reject(f"it must be {shape}")
+        name, flags, compiler, evidence = (e.get(k) for k in ("name", "flags", "compiler", "evidence"))
+        if not (isinstance(name, str) and ALTERNATE_NAME.fullmatch(name)):
+            reject('it needs a "name" of letters, digits, `.`, `_` and `-`')
+        if name in found:
+            reject("another entry has this name")
+        if flags is None and not compiler:
+            reject('it needs its "flags", or the "compiler" it names')
+        if not (isinstance(flags or "", str) and isinstance(compiler or "", str)):
+            reject('"flags" and "compiler" are strings')
+        if not (isinstance(evidence, str) and evidence.strip()):
+            reject('it needs its "evidence"')
+        found[name] = e
+    return found
 
 
 def pattern_list(key):
@@ -1292,11 +1336,11 @@ def scan(text, headers=(), shared=()):
     return bad, sorted(debt, key=lambda d: (d["line"], d["kind"]))
 
 
-def fill(template, t, compiler, obj, report, tree, source=None):
+def fill(template, t, compiler, obj, report, tree, source=None, alternate=""):
     return expand(
         template, id=t["id"], unit=t["unit"], source=source or t["source"], expected=t["expected"],
         address=t["address"], obj=obj, report=report,
-        symbols=Path(tree) / SYMBOLS, compiler=compiler,
+        symbols=Path(tree) / SYMBOLS, compiler=compiler, alternate=alternate,
         tools=Path(tree) / "tools", python=sys.executable,
     )
 
@@ -1315,9 +1359,9 @@ def launch(command, cwd, environment, capture=True):
                           capture_output=True, text=True, errors="replace")
 
 
-def adapter(template, t, compiler, obj, report, tree, environment, source=None):
+def adapter(template, t, compiler, obj, report, tree, environment, source=None, alternate=""):
     """Run one filled build or diff adapter command."""
-    return launch(fill(template, t, compiler, obj, report, tree, source), tree, environment)
+    return launch(fill(template, t, compiler, obj, report, tree, source, alternate), tree, environment)
 
 
 def build_unit(environment, t, compiler, tree, source, objdir, report=""):
@@ -1679,6 +1723,56 @@ def find_function(name):
     if len(found) != 1:
         die(f"no one function is named {name}: {', '.join(f['id'] for f in found) or 'inventory.json holds none'}")
     return dict(found[0], expected=expected_path(found[0]))
+
+
+def alternate_fault(environment, t, compiler, name, entry, tree):
+    """Why the build adapter did not build t's unit under the alternate `name`, or ''.
+
+    Given a name, the adapter answers with a JSON line naming the set it built with. One that ignores
+    the name cannot. The object is thrown away: nothing is compared or recorded.
+    """
+    with temp_folder("obj") as objdir:
+        obj = str(Path(objdir) / f"{t['unit']}.obj")
+        b = adapter(CFG["build"], t, compiler, obj, "", tree, environment, alternate=name)
+    if b.returncode != 0:
+        return f"the build adapter failed under alternate `{name}`: {(b.stderr or b.stdout)[-2000:]}"
+    said = None
+    for line in b.stdout.splitlines():
+        with contextlib.suppress(ValueError):
+            out = json.loads(line)
+            if isinstance(out, dict) and "alternate" in out:
+                said = out
+    if not said or said["alternate"] != name:
+        return (f"the build adapter ignored alternate `{name}`: it printed no JSON line "
+                f"naming it, {json.dumps({'alternate': name})}")
+    if "flags" in entry and said.get("flags") != entry["flags"]:
+        return (f"under alternate `{name}` the build adapter built with the flags {json.dumps(said.get('flags'))}, "
+                f"not the contract's {json.dumps(entry['flags'])}")
+    return ""
+
+
+def cmd_alternates(a):
+    """Build one known function under each alternate, to prove the build adapter honours the name. The
+    pipeline check runs it."""
+    sets = alternates()
+    if not sets:
+        print("no alternates in decomp.json: nothing to build")
+        return
+    t, _ = read_ticket(a.id)
+    compilers = {}
+    for name, entry in sets.items():  # every compiler is resolved before anything is built
+        compilers[name] = entry.get("compiler") or compiler_for(t["unit"])
+        stop_if_unlisted(compilers[name], f"alternate `{name}`", "an alternate is built only with its own compiler")
+    environment = doctor(full=False, need=tools_needed(compilers.values()))
+    faults = []
+    for name, entry in sets.items():
+        fault = alternate_fault(environment, t, compilers[name], name, entry, os.getcwd())
+        if fault:
+            faults.append(fault)
+        else:
+            print(f"alternate `{name}`: built {t['id']}" + (f" with {compilers[name]}" if compilers[name] else ""))
+    if faults:
+        die("\n".join(faults))
 
 
 def cmd_refs(a):
@@ -7192,6 +7286,7 @@ def main():
     x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open"); x.set_defaults(f=cmd_release)
     x = s.add_parser("inventory"); x.add_argument("--redo", action="store_true"); x.set_defaults(f=cmd_inventory)
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
+    x = s.add_parser("alternates"); x.add_argument("id"); x.set_defaults(f=cmd_alternates)
     x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
     x.set_defaults(f=cmd_refs)
     x = s.add_parser("twins"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_twins)
@@ -7235,6 +7330,7 @@ def main():
     if not (a.cmd == "revalidate" and a.candidate and not a.judged_for):
         for key in PATTERN_KEYS:
             pattern_list(key)
+        alternates()
     sweep_temp()
     try:
         a.f(a)

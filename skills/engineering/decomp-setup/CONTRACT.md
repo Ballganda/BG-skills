@@ -25,6 +25,7 @@ Each heading carries one tag. `[needs IDENTIFY]` means its answers depend on the
 - Global flags: compiler and linker, each with its evidence.
 - Default compiler: its tool name in `toolchain.json` (mirrored in `decomp.json`).
 - Per-unit compilers and flags: only where evidence shows the original used them, each unit with its evidence (compilers mirrored in `decomp.json`).
+- Alternate flag sets (`alternates` in `decomp.json`, optional): the sets the identification's runner-up candidates and region findings left plausible. Each is `{"name": "<name>", "flags": "<the whole compiler flag set>", "evidence": "<why it stays plausible>"}`. In place of `flags`, or beside them, `"compiler": "<tool name>"` names another provisioned compiler. The `build` adapter takes the name as `{alternate}`. `None` is a valid entry and switches the feature off. No unit is built or matched under an alternate: the flags above are the contract's.
 - Pragma allowlist and attribute allowlist (regexes, mirrored in `decomp.json`), each entry with the evidence that the original used it.
 - Function order within a unit: address order, or the order this compiler emits (deferred inlining, one section per function, hot and cold splitting), with its evidence.
 - Provisioning, per tool (mirrored in `toolchain.json`): installed by the agent or the user, the source URL, size, SHA-256, and where the hash comes from.
@@ -73,5 +74,6 @@ Each heading carries one tag. `[needs IDENTIFY]` means its answers depend on the
 - The link from raw blocks alone, with no source unit, reproduces the original's hash (or the link is marked unavailable above).
 - Where template search is allowed: for a build known to differ, the diff result carries `first_differ` and `function_sha256`, and the report holds more than its header line.
 - Where the contract has a reference adapter: it reports one known reference of one function.
+- Where the contract lists alternates: one known function builds under each, by name.
 - Each check, the command, its result, and the Unix time it passed.
 ```
