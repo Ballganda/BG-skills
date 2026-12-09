@@ -3001,6 +3001,31 @@ def matched_debt(ts):
     return {tid: [k for k in DEBT_KINDS if k in kinds] for tid, kinds in out.items() if tid in ids}
 
 
+def claim_lines(ts):
+    """Print one line per unit with open flag claims, and the FLAG-CLAIM line. Prints nothing when none is open.
+
+    A claim is open while its ticket is `blocked-contract`, under its latest `flag-claim` event. A unit with
+    claims and matches under its own flags is a suspect boundary: a unit has one flag set."""
+    latest = {}
+    for e in records("events.jsonl"):
+        if e["event"] == "flag-claim":
+            latest[e["ticket"]] = e
+    per_unit = {}
+    for t in ts:
+        e = latest.get(t["id"])
+        if t["status"] == "blocked-contract" and e:
+            per_unit.setdefault(t["unit"], {}).setdefault(e["alternate"], []).append(t["id"])
+    for unit in sorted(per_unit):
+        matched = sum(1 for t in ts if t["unit"] == unit and t["status"] in MATCHED)
+        parts = [f"{name}: {', '.join(sorted(ids))}" for name, ids in sorted(per_unit[unit].items())]
+        print(f"flag-claim: {unit} | " + " | ".join(parts) + f" | matched under own flags: {matched}"
+              + (" | SUSPECT-BOUNDARY" if matched else ""))
+    if per_unit:
+        n = sum(len(ids) for u in per_unit.values() for ids in u.values())
+        print(f"FLAG-CLAIM: {n} parked tickets in {len(per_unit)} units match only under another flag set. "
+              "Tell the user to run /decomp-setup to decide the units' flags.")
+
+
 def cmd_report(a):
     ts = all_tickets()
     atts = records("attempts.jsonl")
@@ -3033,6 +3058,7 @@ def cmd_report(a):
     if twins:
         print(twins)
     print(f"gaps:      {len(blocked_at_dispatch(ts))} blocked at dispatch by the gap list")
+    claim_lines(ts)
     by_model = {}
     for m in matches:
         c = by_model.setdefault(m["model"], [0, 0])
@@ -3063,7 +3089,9 @@ def cmd_report(a):
     # Early warning: many small attempts, no match at all.
     small = [r for r in atts if r["tier"] in ("TINY", "SMALL")]
     if len(small) >= EARLY_WARNING_ATTEMPTS and not any(r["result"] == "bytes-match" for r in atts):
-        print(f"EARLY-WARNING: {len(small)} TINY/SMALL attempts, no match. Suspect the contract's compiler or flags; stop and tell the user to revisit /decomp-setup.")
+        first = (" Test the contract's alternates first: " + ", ".join(alternates()) + ".") if alternates() else ""
+        print(f"EARLY-WARNING: {len(small)} TINY/SMALL attempts, no match. Suspect the contract's compiler or flags;{first} "
+              "stop and tell the user to revisit /decomp-setup.")
 
     # OPEN.md: latest category of every unsolved ticket, grouped.
     latest = {}

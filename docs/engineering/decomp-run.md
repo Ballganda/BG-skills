@@ -82,6 +82,8 @@ Run the tool's `report` and read its `gaps:` line. It counts the tickets that ar
 
 It is parked on a flag claim: the tool proved, in a clean tree, that the writer's source matches the original under one of your contract's alternate flag sets and not under the flags the contract gives the unit. That points at the unit's flags, not at the source, so the run stops spending writers on it. It is not counted as matched. Writers and the coordinator never change flags: you do, through [decomp-setup](./decomp-setup.md). The writer's branch `w/<ticket id>` is kept, and so is the claim's record in the ledger.
 
+The tool's `report` shows these as one `flag-claim:` line per unit: each alternate with the tickets claiming it, and the count of the unit's functions matched under its own flags. When that count is above zero the line ends with `SUSPECT-BOUNDARY`: a unit is one original source file with one flag set, so the unit's boundary may be wrong, not only its flags, and the unit's revision in [decomp-spec-gen](./decomp-spec-gen.md) comes before the flag change. A `FLAG-CLAIM` line then tells you to run `/decomp-setup`. A project with no open claim prints none of these lines. When the report warns that many small attempts found no match, and the contract lists alternates, the warning names them as the first thing to test.
+
 **A writer said it matched, but the ticket wasn't merged.**
 
 The writer's local result doesn't count. The tool's clean build decides the bytes, then the auditor checks the guardrails, and a ticket merges only after both. Where the writer and `verify` disagree, the note says so. When that happens twice in a project, the run tells you, because the writer's environment and the clean build have drifted apart.
