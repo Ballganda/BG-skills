@@ -778,6 +778,113 @@ def sub(base, name):
     return d
 
 
+# ---- report: debt per kind, and DEBT.md ----
+
+DEBT_BODIES = {
+    "steering": "int a(void) { return 1; } /* MATCH */ " + FAKEMATCH_LINE,
+    "pointer-arithmetic": "int b(char *p) { return *(int *)((char *)p + 4); } /* MATCH */",
+    "placeholder-name": "int fn_00401000(void) { return 2; } /* MATCH */",
+    "legacy": "int c(void) { goto end; end: return 3; } /* MATCH */",
+    "clean": "int d(void) { return 4; } /* MATCH */",
+}
+DEBT_KINDS = ("steering", "pointer-arithmetic", "placeholder-name", "legacy")
+DEBT_CONFIG = dict(PLACEHOLDERS, fakematch="allowed", banned=[r"\bgoto\b"])
+
+
+def debt_project(base, bodies, statuses=(), **kw):
+    """A project whose one unit holds a function per body, each under its marker, at 0x401000, 0x401100 and on.
+    Every ticket is integrated unless `statuses` says otherwise, in order."""
+    ids = [tid_at(0x401000 + 0x100 * i) for i in range(len(bodies))]
+    source = "".join(f"// @decomp {i}\n{b}\n" for i, b in zip(ids, bodies))
+    kw["config"] = dict(DEBT_CONFIG, **kw.get("config", {}))
+    p = Project(base, source=source, status="integrated", **kw)
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    for i, tid in enumerate(ids):
+        st = statuses[i] if i < len(statuses) else "integrated"
+        p.write(f"tickets/{UNIT}/{tid}.md", ticket_text(tid, f"0x{0x401000 + 0x100 * i:08X}", SOURCE, st))
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "tickets")
+    return p, ids
+
+
+def debt_line(p):
+    return report_line(p.run("report"), "debt:").strip()
+
+
+def debt_list(p):
+    """DEBT.md as {kind: [ticket ids]}."""
+    out, kind = {}, None
+    p.run("report")
+    for line in (p.root / "DEBT.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            kind = line[3:].split()[0]
+            out[kind] = []
+        elif line.startswith("- "):
+            out[kind].append(line[2:])
+    return out
+
+
+def test_report_counts_the_matched_functions_carrying_each_kind_of_debt(base):
+    p, ids = debt_project(base, list(DEBT_BODIES.values()))
+    want = "steering 1, pointer-arithmetic 1, placeholder-name 1, legacy 1 (4 matched functions affected)"
+    expect(debt_line(p) == want, f"one function per kind: {debt_line(p)}")
+    expect(debt_list(p) == {"steering": [ids[0]], "pointer-arithmetic": [ids[1]], "placeholder-name": [ids[2]],
+                            "legacy": [ids[3]]}, f"DEBT.md names each ticket under its kind: {debt_list(p)}")
+
+
+def test_report_gives_a_debt_line_to_the_function_whose_marker_precedes_it(base):
+    two = DEBT_BODIES["steering"] + "\n" + DEBT_BODIES["pointer-arithmetic"].replace("int b", "int e")
+    p, ids = debt_project(base, [DEBT_BODIES["clean"], two, DEBT_BODIES["clean"]])
+    expect(debt_list(p)["steering"] == [ids[1]] and debt_list(p)["pointer-arithmetic"] == [ids[1]],
+           f"both belong to the second function: {debt_list(p)}")
+    expect(debt_line(p).endswith("(1 matched functions affected)"), f"counted once: {debt_line(p)}")
+
+
+def test_report_lists_a_function_under_every_kind_it_carries(base):
+    both = DEBT_BODIES["steering"] + "\n" + DEBT_BODIES["placeholder-name"]
+    p, ids = debt_project(base, [both])
+    got = debt_list(p)
+    expect(got["steering"] == got["placeholder-name"] == [ids[0]], f"under each kind: {got}")
+    expect(debt_line(p).endswith("(1 matched functions affected)"), f"one function: {debt_line(p)}")
+
+
+def test_report_has_a_zero_line_and_an_empty_list_for_a_project_without_debt(base):
+    p, _ = debt_project(base, [DEBT_BODIES["clean"]])
+    expect(debt_line(p) == "steering 0, pointer-arithmetic 0, placeholder-name 0, legacy 0 (0 matched functions affected)",
+           debt_line(p))
+    expect(debt_list(p) == {k: [] for k in DEBT_KINDS}, f"{debt_list(p)}")
+
+
+def test_report_drops_debt_once_the_integration_branch_no_longer_holds_it(base):
+    p, ids = debt_project(base, list(DEBT_BODIES.values()))
+    expect("steering 1" in debt_line(p), "owed first")
+    paid = (p.root / SOURCE).read_text(encoding="utf-8").replace(FAKEMATCH_LINE, "")
+    p.write(SOURCE, paid)
+    p.git("commit", "-q", "-am", "pay")
+    expect(debt_line(p).startswith("steering 0,") and ids[0] not in debt_list(p)["steering"],
+           f"paid debt is gone: {debt_line(p)}")
+
+
+def test_report_does_not_count_debt_in_an_unmatched_function(base):
+    p, ids = debt_project(base, [DEBT_BODIES["steering"], DEBT_BODIES["legacy"]], statuses=("open", "claimed"))
+    expect(debt_line(p).endswith("(0 matched functions affected)") and not any(debt_list(p).values()),
+           f"only matched functions count: {debt_line(p)}")
+
+
+def test_report_reads_the_integration_branch_and_not_the_checkout(base):
+    p, ids = debt_project(base, [DEBT_BODIES["steering"]])
+    p.branch("w/x", {SOURCE: CLEAN})
+    p.git("checkout", "-q", "w/x")
+    expect(debt_line(p).startswith("steering 1,"), "the integration branch's source is the one read")
+
+
+def test_report_percentage_matched_ignores_debt(base):
+    p, _ = debt_project(base, list(DEBT_BODIES.values()))
+    clean, _ = debt_project(sub(base, "c"), [DEBT_BODIES["clean"]] * 5)
+    got = [report_line(q.run("report"), "functions:") for q in (p, clean)]
+    expect(got[0] == got[1], f"debt changes no percentage: {got}")
+
+
 def test_doctor_reports_the_template_search_and_fakematch_rules(base):
     r = Project(base, config={"template_search": False, "fakematch": "allowed"}).run("doctor")
     expect(r.returncode == 0 and "template search: not allowed" in r.stdout and "fakematch: allowed" in r.stdout,
