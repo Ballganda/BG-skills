@@ -1,6 +1,6 @@
 ## What it does
 
-`decomp-reference` repairs the shared declarations every writer compiles against (structs, fields, function signatures, calling conventions in `include/`) and the symbol map every diff resolves against (`symbols.json`). It runs when writers have stopped on a `gap`: it gathers the evidence for each gap from every function that touches the declaration, edits the headers and the map, and proves the change.
+`decomp-reference` repairs the shared declarations every writer compiles against (structs, fields, function signatures, calling conventions in `include/`) and the symbol map every diff resolves against (`symbols.json`). It runs when tickets are blocked on a `gap`: it gathers the evidence for each gap from every function that touches the declaration, edits the headers and the map, and proves the change.
 
 A repair that breaks one existing match is rejected, however many blocked tickets it would unblock. One wrong field breaks many functions at once, so every change must leave every matched function still matching, and when the old matches and the new evidence cannot both hold, the change for that gap is discarded and the conflict reported with its addresses.
 
@@ -19,6 +19,8 @@ Reach for it when tickets sit at `blocked-reference`. In practice [decomp-run](.
 ## Prerequisites
 
 A decomp project from [decomp-setup](./decomp-setup.md) and [decomp-start](./decomp-start.md), with tickets blocked on a gap and the gap lines in their notes. It writes only `include/` and `symbols.json`, on a new `r/<slug>` branch in its own worktree, while holding the project's `reference` lock.
+
+Some tickets are blocked before any writer sees them, because [decomp-run](./decomp-run.md) found addresses the symbol map cannot name. Their note is the tool's gap list (target address, offset, and kind of each reference), and the skill takes it as evidence of which addresses to name. The names themselves still come from the binary.
 
 ## Evidence, then revalidation
 

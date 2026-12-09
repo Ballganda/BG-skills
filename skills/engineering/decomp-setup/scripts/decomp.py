@@ -873,6 +873,22 @@ def event_regressed(tid):
     append("events.jsonl", {"unix": now(), "ticket": tid, "event": "regressed"})
 
 
+def event_blocked_at_dispatch(tid):
+    append("events.jsonl", {"unix": now(), "ticket": tid, "event": "blocked-at-dispatch"})
+
+
+def event_unblocked(tid):
+    append("events.jsonl", {"unix": now(), "ticket": tid, "event": "unblocked"})
+
+
+def blocked_at_dispatch(tickets):
+    """The tickets the gap list is blocking now: blocked, and not reopened since the gap list blocked them."""
+    last = {e["ticket"]: e["event"] for e in records("events.jsonl")
+            if e["event"] in ("blocked-at-dispatch", "unblocked")}
+    return [t["id"] for t in tickets
+            if t["status"] == "blocked-reference" and last.get(t["id"]) == "blocked-at-dispatch"]
+
+
 def event_rejected_repair(ref):
     append("events.jsonl", {"unix": now(), "ref": ref, "event": "rejected-repair"})
 
@@ -935,6 +951,8 @@ def record_audit_fail(t, last, auditor):
 RECORDS = {  # event: what the move writes to the ledger
     "audit-pass": record_audit_pass,
     "audit-fail": record_audit_fail,
+    "block": lambda t, gap_list=False: gap_list and event_blocked_at_dispatch(t["id"]),
+    "unblock": lambda t: event_unblocked(t["id"]),
     "integrate": lambda t: event_integrated(t["id"]),
     "revalidate-pass": lambda t: event_revalidated(t["id"]),
     "regress": lambda t: event_regressed(t["id"]),
@@ -1626,12 +1644,22 @@ def cmd_release(a):
     if not may_move(t, event):  # the user typed `release`, so name it and every status it accepts for --to
         accepted = "claimed" if a.to == "blocked-reference" else "claimed or blocked-reference"
         die(f"{a.id} is {t['status']}; release needs {accepted}")
+    gaps = []
+    if a.gap_list:  # read before anything changes: the record must be true
+        if event != "block":
+            die("release --gap-list needs --to blocked-reference")
+        gaps = gap_lines(references_of(t, twin_index()))
+        if not gaps:
+            die(f"{a.id} has no unresolved reference to block on; see `dossier {a.id} --gaps`")
     discard_background(a.id)
     for kept in (check_dir(a.id), *winner_dirs(a.id)):  # the ticket's diff report and winning sources
         remove_tree(kept)
     with contextlib.suppress(OSError):
         (search_dir(a.id) / NOTICES_FILE).unlink()  # the ticket's next round states each adapter notice in full
-    print(f"{a.id} -> {move(a.id, event)}")
+    after = move(a.id, event, **({"gap_list": True} if gaps else {}))
+    if gaps:
+        append_note(a.id, "gap: " + "; ".join(gaps))
+    print(f"{a.id} -> {after}")
 
 
 def run_adapter(name, environment, **values):
@@ -2574,28 +2602,40 @@ def last_check(tid):
             "report": str(report) if report.is_file() else None}
 
 
+def references_of(t, index):
+    """The ticket's references with their names from the symbol map, or "unavailable" with no reference adapter."""
+    if t["id"] not in index:
+        die(f"inventory.json has no in-scope function {t['id']}")
+    if not CFG.get("reference"):
+        return "unavailable"
+    names = symbol_names(t["unit"])
+    return [{"offset": r["offset"], "kind": r["kind"], "target": r["target"],
+             "name": names.get(same_address(r["target"]))} for r in index[t["id"]]["references"]]
+
+
+def gap_lines(references):
+    """The lines `dossier --gaps` prints: one per reference the symbol map cannot name."""
+    if references == "unavailable":
+        return []
+    return [f"{r['target']} {r['offset']} {r['kind']}" for r in references if r["name"] is None]
+
+
 def cmd_dossier(a):
     """Print what the tool knows about one ticket, as one JSON line. It builds nothing and changes no project file."""
     t, body = read_ticket(a.id)
     index = twin_index()
-    if t["id"] not in index:
-        die(f"inventory.json has no in-scope function {t['id']}")
-    references = strings = unresolved = "unavailable"
-    if CFG.get("reference"):
-        found = index[t["id"]]["references"]
-        names = symbol_names(t["unit"])
-        references = [{"offset": r["offset"], "kind": r["kind"], "target": r["target"],
-                       "name": names.get(same_address(r["target"]))} for r in found]
+    references = references_of(t, index)
+    strings = unresolved = "unavailable"
+    if references != "unavailable":
         strings = [{"offset": r["offset"], "target": r["target"], "text": r["text"].strip()}
-                   for r in found if r["kind"] == "data" and "text" in r]
+                   for r in index[t["id"]]["references"] if r["kind"] == "data" and "text" in r]
         unresolved = sum(r["name"] is None for r in references)
     if a.gaps:
         if references == "unavailable":
             print("no reference adapter in decomp.json: unresolved references cannot be listed", file=sys.stderr)
             return
-        for r in references:
-            if r["name"] is None:
-                print(f"{r['target']} {r['offset']} {r['kind']}")
+        for line in gap_lines(references):
+            print(line)
         return
     group = next((g for g in twin_groups(index) if t["id"] in g), [])
     is_open, reason = gate(t)
@@ -2807,6 +2847,7 @@ def cmd_report(a):
     twins = twin_line(ts, atts)
     if twins:
         print(twins)
+    print(f"gaps:      {len(blocked_at_dispatch(ts))} blocked at dispatch by the gap list")
     by_model = {}
     for m in matches:
         c = by_model.setdefault(m["model"], [0, 0])
@@ -7283,7 +7324,8 @@ def main():
     s.add_parser("gen-tickets").set_defaults(f=cmd_gen_tickets)
     x = s.add_parser("next"); x.add_argument("--n", type=int, default=3); x.add_argument("--first"); x.add_argument("--reason"); x.set_defaults(f=cmd_next)
     x = s.add_parser("claim"); x.add_argument("id"); x.add_argument("--by", required=True); x.set_defaults(f=cmd_claim)
-    x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open"); x.set_defaults(f=cmd_release)
+    x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open")
+    x.add_argument("--gap-list", action="store_true"); x.set_defaults(f=cmd_release)
     x = s.add_parser("inventory"); x.add_argument("--redo", action="store_true"); x.set_defaults(f=cmd_inventory)
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
     x = s.add_parser("alternates"); x.add_argument("id"); x.set_defaults(f=cmd_alternates)

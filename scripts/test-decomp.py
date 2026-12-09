@@ -2561,6 +2561,74 @@ def test_dossier_counts_a_reference_the_symbol_map_does_not_name_and_gaps_lists_
     expect(gaps(p) == ["0x00403000 7 data", "0x00404000 12 jump"], f"target, offset and kind: {gaps(p)}")
 
 
+# A symbol map that leaves MINE's data read and jump unnamed.
+GAPPED = {"_helper": "0x00402000"}
+
+
+def block_at_dispatch(p):
+    """What `decomp-run` runs for a picked ticket whose gap list is not empty."""
+    r = p.run("claim", TID, "--by", "gap-list")
+    expect(r.returncode == 0, "the claim is taken", r)
+    return p.run("release", TID, "--to", "blocked-reference", "--gap-list")
+
+
+def blocked_at_dispatch(p):
+    """The count on the `gaps:` line of `report`."""
+    r = p.run("report")
+    got = re.fullmatch(r"\s*(\d+) blocked at dispatch by the gap list", report_line(r, "gaps:"))
+    expect(got is not None, "report should count the tickets blocked at dispatch", r)
+    return int(got[1])
+
+
+def test_gap_list_release_blocks_the_ticket_notes_the_gap_lines_and_records_why(base):
+    p = dossier_project(base, named=GAPPED)
+    r = block_at_dispatch(p)
+    expect(r.returncode == 0 and ticket_status(p, TID) == "blocked-reference", "the ticket is blocked", r)
+    note = ticket_notes(p, TID)
+    expect(len(note) == 1 and note[0].endswith(" gap: 0x00403000 7 data; 0x00404000 12 jump"),
+           f"the note is the gap lines: {note}", r)
+    got = [(e["event"], e["ticket"]) for e in p.lines("events.jsonl")]
+    expect(got == [("blocked-at-dispatch", TID)], f"the cause is recorded: {got}", r)
+    expect(not p.lock_file(f"unit-{UNIT}").exists(), "the unit is free again", r)
+
+
+def test_gap_list_release_is_refused_when_there_is_no_gap_list(base):
+    for d, kw in each(base, [{}, {"reference": False, "named": GAPPED}]):
+        p = dossier_project(d, **kw)
+        r = block_at_dispatch(p)
+        expect(r.returncode == 1 and "no unresolved reference" in r.stderr, "there is nothing to block on", r)
+        expect(ticket_status(p, TID) == "claimed" and not p.lines("events.jsonl"), "nothing changes", r)
+
+
+def test_gap_list_release_needs_the_blocked_reference_target(base):
+    p = dossier_project(base, named=GAPPED)
+    p.run("claim", TID, "--by", "gap-list")
+    r = p.run("release", TID, "--gap-list")
+    expect(r.returncode == 1 and "--to blocked-reference" in r.stderr, "the flag names its target", r)
+    expect(ticket_status(p, TID) == "claimed", "nothing changes", r)
+
+
+def test_report_counts_a_block_at_dispatch_and_not_a_writer_s_gap(base):
+    other = tid_at(0x401100)
+    p = dossier_project(base, named=GAPPED, others={0x401100: MINE})
+    expect(blocked_at_dispatch(p) == 0, "none yet")
+    p.run("claim", other, "--by", "w1")
+    r = p.run("release", other, "--to", "blocked-reference")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a writer's gap is not counted", r)
+    r = block_at_dispatch(p)
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 1, "the block at dispatch is counted", r)
+
+
+def test_report_count_of_blocks_at_dispatch_falls_when_the_ticket_is_reopened(base):
+    p = dossier_project(base, named=GAPPED)
+    block_at_dispatch(p)
+    r = p.run("release", TID, "--to", "open")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a reopened ticket is not counted", r)
+    p.run("claim", TID, "--by", "w1")
+    r = p.run("release", TID, "--to", "blocked-reference")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a writer's gap on it later is not counted", r)
+
+
 def test_dossier_gaps_prints_nothing_when_every_reference_resolves(base):
     r = dossier_project(base).run("dossier", TID, "--gaps")
     expect(r.returncode == 0 and r.all == "", "no unresolved reference, so no output", r)
