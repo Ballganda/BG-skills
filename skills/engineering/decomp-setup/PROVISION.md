@@ -60,6 +60,7 @@ The contract names exact tools. Provisioning puts those tools on this machine, r
 - `hosts` limits a prerequisite or a tool entry to the systems whose `sys.platform` starts with one of its values (`win32`, `linux`, `darwin`). Without it the entry applies everywhere. A tool that needs another archive, other files, or another banner per system gets one entry per host under the same `name`.
 - A tool the user installs has `"installed_by": "user"` and no `source` or `unpack`.
 - A unit built with another compiler build than the rest gets that build as its own tool entry. `decomp.json` names the default in `compiler` and maps the unit in `unit_compilers`.
+- A compiler that only an alternate flag set names is a tool entry like any other. `decomp.json` names it in that entry's `compiler`.
 
 **`.decomp/local.json`** is this machine's half, and is never committed:
 
