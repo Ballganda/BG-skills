@@ -14,17 +14,22 @@ Read, in this order:
 1. The ticket. Its notes are earlier attempts on this function: never repeat an approach a note records without new evidence.
 2. `DECOMP.md`'s Toolchain and Matching sections, including the fakematch rule.
 3. `PATTERNS.md`: proven idioms for this compiler.
-4. The original's disassembly: `python tools/decomp.py disasm <id>`.
-5. The unit's source file, and the shared headers it includes.
-6. `python tools/decomp.py similar <id>`: the closest solved functions. Read their source as guidance, not as a substitute for reading this one.
+4. The ticket's dossier: `python tools/decomp.py dossier <id>`, one JSON line. Read it before the disassembly:
+   - `references`: every call, jump, and data reference of the function, in instruction order, each with its `name` from the symbol map or `null`.
+   - `strings`: the text each data reference reads, so you can read the function's purpose from evidence.
+   - `twins` and `similar`: the closest solved functions. A `twin` is the same code as yours apart from the addresses it calls and reads (without a reference adapter, the same bytes), so start from its source and check each name against your disassembly. The others are guidance, not a substitute for reading this one.
+   - `last_check` and `notes`: where earlier attempts stand. A writer picking up a ticket others tried continues from them instead of restarting.
+   - If `references` reads `"unavailable"`, the project has no reference adapter. List the references from the disassembly by hand, as before, and check each against `symbols.json` yourself.
+5. The original's disassembly: `python tools/decomp.py disasm <id>`. The dossier does not replace it: read every instruction.
+6. The unit's source file, and the shared headers it includes.
 
 ## 2. Separate known from unknown
 
-List every type, field, callee, global, and calling convention the function touches. Next to each, write where it comes from: a shared header, or an address and instruction in the disassembly.
+Start from the dossier's `references`. A reference with a `name` is a callee or global whose address the symbol map holds. A reference with `"name": null` has no name in `symbols.json`, so the diff cannot prove your call reaches its target: that is a `gap`. `python tools/decomp.py dossier <id> --gaps` lists every such reference with its address and offset. Stop and report them before you write a line.
 
-A callee or global also needs its address in `symbols.json`: without it the diff cannot prove your call reaches the right target.
+Then add what the tool cannot derive: every type, field, and calling convention the function touches. Next to each, write where it comes from: a shared header, or an address and instruction in the disassembly. Where `references` is `"unavailable"`, list the callees and globals from the disassembly, and check each against `symbols.json` with the same rule for any that is missing.
 
-If any is missing from the headers or the symbol map, or contradicts them, **stop**: report a `gap` naming the declaration and the evidence. A local stand-in would hide the gap from every other function that needs the same declaration.
+If a type, field, or calling convention is missing from the headers, or contradicts them, **stop**: report a `gap` naming the declaration and the evidence. A local stand-in would hide the gap from every other function that needs the same declaration.
 
 ## 3. Write
 
@@ -38,7 +43,14 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 - **`build-fail`**: fix your own source. If the error is a missing or wrong shared declaration, that is a `gap`: stop.
 - **`guardrail`**: the scan quotes the line and names the rule. Rewrite it within the guardrails: a trigraph, a line continuation, a `%:` digraph, or token pasting is refused whatever it spells, so write the plain form. An attribute outside the contract's allowlist is refused too: if the evidence shows the original used it, that is a `gap` for the contract, not yours to add.
 - **`differ`**: open the diff report and find the **first** differing instruction. Read [MISMATCH.md](MISMATCH.md) for its category, write two or three ranked hypotheses (each with the change it predicts will remove the difference), then make **one** change per iteration. Progress is a falling `differ_bytes`; a change that does not lower it is reverted, unless it moves the first difference later. When the JSON says `search_open` is true, take the template step instead of a single change.
+- **`differ` with `flag_claim`**: your source equals the original in every byte under the contract's alternate flag set that `flag_claim` names, so the unit's flags are in doubt, not your source. It is no match. **Stop**: make no further change and no template round, commit the source, and report `local: differ <n>B`, `category: optimization`, with the alternate's name in `note`.
 - **`bytes-match`**: done.
+
+A result marked `unchanged: true` is the earlier one printed again, because nothing that decides it changed. It is not an attempt: make a change or stop.
+
+Where the contract lists alternates, the tool builds your source once under each when a difference looks like flags: when you pass `--category optimization`, when your last three attempts show no fall in `differ_bytes`, or when you pass `--alternates`. Pass `optimization` as soon as you read a difference no source change reaches, even on unchanged source: the alternates are then built though the contract's build is not repeated. `alternates_tried` without `flag_claim` means none matched, so the flags are not shown wrong: for `optimization`, record it and stop. Never name, try, or write toward a flag yourself: the flag claim is the one way you raise the flags.
+
+The JSON's `debt` lists the shortcuts the unit's source holds, each with its line. Debt does not block a match. While you hold the function, remove its debt where the evidence allows, keeping `bytes-match`: write a `pointer-arithmetic` line as a member access when the headers have the field. A field the headers lack is a reference gap: name it in `gap`, and do not declare it locally. Replace a `placeholder-name` only with a name the shared headers or the symbol map already give: never invent one.
 
 ### Template step
 
@@ -54,7 +66,7 @@ Run `python tools/decomp.py check <id> --category <c>` and read the result. `<c>
 
 A template round is one attempt. A summary with `repeat: true` is not one: every candidate came from the result cache, so the round told you nothing new and costs nothing. Do not run an unchanged template again; change it first. A file with no choice point is refused: a plain compile is `check`'s job. When a round leaves the best `differ_bytes` no lower than the one before, stop and report the ticket as stuck in `note`: do not run a third plateau round.
 
-Stop at a local `bytes-match` or when the contract's attempt budget for this tier is spent. Each `check` run and each template round is one attempt.
+Stop at a local `bytes-match` or when the contract's attempt budget for this tier is spent. Only changed checks and template rounds are attempts: count those.
 
 ## 5. Commit and report
 
@@ -65,7 +77,7 @@ ticket: <id>
 local: bytes-match | differ <n>B | build-fail | gap
 category: <one mismatch category, or none>
 attempt: <single | template>
-note: <what you tried and what it showed, under 15 words>
+note: <what you tried and what it showed, under 15 words; on a flag claim, `flag claim: <alternate>`>
 lesson: <instruction pattern> => <source idiom>, or none
 gap: <declaration, evidence address and instruction>, or none
 ```

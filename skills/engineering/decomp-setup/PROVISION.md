@@ -60,6 +60,7 @@ The contract names exact tools. Provisioning puts those tools on this machine, r
 - `hosts` limits a prerequisite or a tool entry to the systems whose `sys.platform` starts with one of its values (`win32`, `linux`, `darwin`). Without it the entry applies everywhere. A tool that needs another archive, other files, or another banner per system gets one entry per host under the same `name`.
 - A tool the user installs has `"installed_by": "user"` and no `source` or `unpack`.
 - A unit built with another compiler build than the rest gets that build as its own tool entry. `decomp.json` names the default in `compiler` and maps the unit in `unit_compilers`.
+- A compiler that only an alternate flag set names is a tool entry like any other. `decomp.json` names it in that entry's `compiler`.
 
 **`.decomp/local.json`** is this machine's half, and is never committed:
 
@@ -71,7 +72,7 @@ A tool with no entry in `roots` lives in `.decomp/toolchain/<name>/`, where `pro
 
 ## Steps
 
-1. **List.** From `IDENTIFY.md`'s Toolchain requirements, list every host prerequisite and every tool the contract and the four adapters need, with its status on this machine (installed with a matching banner, installed with a different one, missing).
+1. **List.** From `IDENTIFY.md`'s Toolchain requirements, list every host prerequisite and every tool the contract and the four adapters need, with its status on this machine (installed with a matching banner, installed with a different one, missing). List too each [library source](#library-source-for-a-probe) a probe in `IDENTIFY.md` needs.
 2. **Find sources.** For each tool that is not installed, call the Skill tool with `research` to find the vendor's official download: the URL, the size, and a published hash when one exists. A mirror, an archive site, or a repack is not a source: when the vendor no longer offers the tool, say so, and that tool is the user's to supply.
 3. **Ask.** Show the user one table: tool, exact version, source URL, size, and what unpacking does. Ask who installs each tool:
    - **The agent**: you download and unpack it, after the user approves this list. The approval covers these files from these URLs and nothing else.
@@ -81,7 +82,16 @@ A tool with no entry in `roots` lives in `.decomp/toolchain/<name>/`, where `pro
 4. **Write** `toolchain.json` and `.decomp/local.json`, copy [scripts/decomp.py](scripts/decomp.py) into `tools/` if it is not there yet, and write the [wrapper](#the-wrapper) and any [unpack scripts](#unpack-scripts).
 5. **Provision.** Run `python tools/decomp.py provision`. It checks the host prerequisites, downloads over HTTPS, compares size and SHA-256 before unpacking anything, and stops on a difference. A file already in `.decomp/downloads/` (one the user supplied, or an earlier download) is compared as it is, and downloaded again only with `--force`. When the vendor publishes no hash, leave `sha256` empty for the first run: `provision` prints the download's size and hash and unpacks nothing. Record them with `hash_from` as `first download on <Unix time>`, tell the user that this hash pins the file but does not vouch for it, and run again.
 6. **Prove.** Run `python tools/decomp.py doctor`. It passes only when the target is an accepted edition and every prerequisite, listed file, and banner equals `toolchain.json`. Paste its output into `DECOMP.md`.
-7. **Probe.** With the toolchain present, run the probes `IDENTIFY.md` listed for this candidate and record each result there. A probe that kills the candidate sends you back to step 1 with the next one: remove the dead candidate's folder and its `toolchain.json` entry.
+7. **Probe.** With the toolchain present, run the probes `IDENTIFY.md` listed for this candidate, the library-source probes included (as `decomp-identify` describes them), and record each result there. A probe that kills the candidate sends you back to step 1 with the next one: remove the dead candidate's folder and its `toolchain.json` entry.
+
+## Library source for a probe
+
+A probe may need the public source of a library found in the target. That source is a file the user can approve, under the same terms as a tool:
+
+- Find it and ask for it in steps 2 and 3: the library, the exact version, the official URL of the project that publishes it, the size, and a published hash when one exists. The user may instead supply a folder they already have.
+- Once approved, download it over HTTPS into `.decomp/downloads/`, compare it with any published hash, and unpack it into `.decomp/probes/<library>-<version>/`.
+- Record the URL, size, and SHA-256 beside the probe in `IDENTIFY.md`. It is no part of the build, so it gets no entry in `toolchain.json`.
+- Compile its source files with the candidate compiler through [the wrapper](#the-wrapper). Its build scripts and any binaries it ships are never run.
 
 ## Unpack scripts
 
@@ -132,7 +142,7 @@ Windows runs the tools natively, and the Visual Studio toolset is usually the co
 
 ## Never
 
-- Download anything the user has not approved in step 3, or from a URL that is not in `toolchain.json`.
+- Download anything the user has not approved in step 3. A tool comes only from its URL in `toolchain.json`, and [library source for a probe](#library-source-for-a-probe) comes only from the URL they approved.
 - Run an installer other than the vendor installer already on this machine, or run any installer without the user's approval of its exact command.
 - Install a host prerequisite. Name it, give its version, and leave the install to the user.
 - Edit `toolchain.json` to make `doctor` pass. The machine changes to fit the contract, or the contract changes through the user and an ADR.

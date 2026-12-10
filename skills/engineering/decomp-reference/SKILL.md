@@ -22,6 +22,8 @@ For each gap in the blocked tickets' notes, collect evidence from **every** func
 - **Signatures and conventions**: callers' argument setup and the callee's stack cleanup (`ret N`, `this` in `ecx`).
 - **Symbol addresses**: the operand of every `call`, `jmp`, and data reference to the symbol in the original, read with `disasm`. They must agree.
 
+A gap note of the form `gap: <target> <offset> <kind>; ...` is the tool's gap list, written when a ticket was blocked at dispatch. Accept it as evidence of which addresses to name: each `<target>` has no entry in the symbol map, and the ticket's function refers to it at byte `<offset>` as a `call`, `jump`, or `data` reference. `python tools/decomp.py dossier <id> --gaps` lists what is still unnamed. The list gives addresses only: what each one is called still comes from the evidence above.
+
 ## 3. Edit
 
 Edit headers in `include/` and `symbols.json`, nothing else. Every added or changed member carries a trailing comment citing one piece of evidence: `// 0x00401234 mov eax, [ecx+0x1c]`. A member whose meaning is unknown is `unk_<hex offset>`, typed only as wide as its accesses show. Fill a span with no observed accesses as padding of the exact size. Name, type, and signedness come only from evidence; never pick them to make something compile.

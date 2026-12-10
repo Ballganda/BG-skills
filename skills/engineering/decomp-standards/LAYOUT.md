@@ -8,7 +8,7 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 | `decomp.json` | The contract's machine-readable part. See [decomp.json](#decompjson) | `/decomp-setup` only |
 | `toolchain.json` | The accepted target editions, host prerequisites and required tools. See [toolchain.json](#toolchainjson) | `/decomp-setup` only |
 | `.decomp/` | This machine only, never committed. See [The .decomp folder](#the-decomp-folder) | `/decomp-setup`, `decomp.py` |
-| `IDENTIFY.md` | The compiler investigation: facts, inferences, ranked candidates, toolchain requirements | `decomp-identify` |
+| `IDENTIFY.md` | The compiler investigation: facts, inferences, ranked candidates, alternates, toolchain requirements | `decomp-identify` |
 | `docs/adr/` | Hard-to-reverse decisions (scope, relocation policy, fakematch rule, an accepted edition) | `domain-modeling` |
 | `tools/` | `decomp.py` plus the project's adapters, the tool wrapper, and any unpack scripts | `/decomp-setup` only |
 | `inventory.json` | Every function and unit found in the target | `tools/inventory` |
@@ -18,19 +18,56 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 | `src/` | Reconstructed source, one file per unit | writers |
 | `include/` | Shared declarations | `decomp-reference` |
 | `symbols.json` | The **symbol map**: one JSON object, symbol name to its address in the original. See [Symbol map](#symbol-map) | `tools/inventory` seeds it, `decomp-reference` extends it |
-| `ledger/` | `attempts.jsonl`, `matches.jsonl`, `events.jsonl`, `evidence/`, `github.json` | `decomp.py` only |
+| `ledger/` | `attempts.jsonl`, `matches.jsonl`, `events.jsonl`, `ports.jsonl`, `evidence/`, `github.json` | `decomp.py` only |
 | `PATTERNS.md` | Proven lessons | `/decomp-run` |
 | `OPEN.md` | Recurring unsolved failures | `decomp.py report` |
+| `DEBT.md` | The matched tickets that carry [debt](GUARDRAILS.md#debt), by kind | `decomp.py report` |
 
 ### decomp.json
 
 - It holds the contract's commands.
+- It may hold `reference`, the command of the optional [reference adapter](#adapters). Without the key every command behaves as it did before the key existed.
 - It holds the guarded paths.
 - It holds the pragma and attribute allowlists.
 - It holds `template_search` and `fakematch`: the contract's template-search and fakematch rules, which `doctor` prints and stops without.
 - It holds the default compiler and each unit that names its own.
 - It holds `link_milestone` (see [report](#report)).
 - It holds `link_unavailable` when the target cannot be linked whole.
+- It may hold the three [pattern lists](#pattern-lists).
+- It may hold `alternates`, the contract's [alternate flag sets](#alternate-flag-sets).
+
+#### Pattern lists
+
+- Three optional keys, mirroring the contract's Matching section. The tool has no entry of its own for any of them.
+  - `leftover_patterns`: a whole identifier in code that matches is refused ([guardrail 9](GUARDRAILS.md)). Comments, strings and `#include` lines are not read.
+  - `comment_ban_patterns`: a regex found in a line's comment text refuses the line ([guardrail 10](GUARDRAILS.md)). Code and strings are not read, nor is the `@decomp <id>` marker.
+  - `placeholder_patterns`: a whole identifier in code that matches is `placeholder-name` [debt](GUARDRAILS.md#debt), one entry per line.
+- Each is a list of `{"pattern": "<regex>", "reason": "<why>"}`.
+- A list that is absent or empty switches its rule off.
+- Every command stops, naming the list and the entry, when a value is not a list, or an entry has no valid regex or no reason. Only the start of `revalidate --candidate` goes on, so that a candidate can repair a bad entry: the candidate's own copy still stops on one.
+
+#### Alternate flag sets
+
+- One optional key, `alternates`, mirroring the contract's Toolchain section: the flag sets the evidence left plausible. Every entry comes from the contract. The tool has none of its own.
+- It is `"None"` or a list of `{"name": "<name>", "flags": "<flags>", "compiler": "<tool name>", "evidence": "<why>"}`.
+  - `name` is unique, made of letters, digits, `.`, `_` and `-`.
+  - An entry has `flags` (the whole compiler flag set), `compiler` (another provisioned compiler), or both.
+- An absent key, an empty list, and `"None"` are the same: nothing is built under any alternate.
+- Every command stops, naming the entry, when one has no usable name, neither flags nor a compiler, or no evidence. Only the start of `revalidate --candidate` goes on, as for a pattern list.
+- A compiler that only an alternate names is needed only to build under that alternate.
+- No unit is matched under an alternate unless the contract names it for that unit (see [Unit alternates](#unit-alternates)). `search` builds with the unit's own flags.
+
+#### Unit alternates
+
+- One optional key, `unit_alternates`, mirroring the contract's Toolchain section: the alternate each unit is built under, once the user accepted that unit's [flag claims](#flag-claim) through `/decomp-setup`.
+- It is `"None"` or a map of unit id to the name of one of the contract's `alternates`. Only the user's accepted change puts an entry there, on a candidate branch ([change flow](#change-flow)): the tool never writes it.
+- A unit with an entry is built, in every command that builds it (`check`, `verify`, `revalidate`, `search`, `link`), under that alternate: its name is passed as `{alternate}`, and the alternate's `compiler`, when it has one, builds the unit. A `unit_compilers` entry of the unit still wins.
+- `check` does not try the unit's own alternate again as one of its alternates.
+- An absent key, an empty map, a unit with no entry and `"None"` are the same: the unit is built as before, with the contract's flags and no name.
+- Every command stops, naming the key, when it is not a map, or an entry names an alternate the contract does not list.
+- A project past setup reaches the key through the skill-upgrade section of `/decomp-setup`: it is offered with the alternates, and an absent key leaves behaviour as before.
+- `verify` judges the contract's build. It builds under an alternate only to confirm a flag claim, with `--alternate`: see [verify](#verify).
+- `check` judges the contract's build. On a difference that looks like flags it also builds under each alternate, which can end in a [flag claim](#flag-claim), never in a match.
 
 ### toolchain.json
 
@@ -46,9 +83,15 @@ A decomp project is its own private git repo. Nothing from the target binary, it
 - `toolchain/` and `downloads/`.
 - Locks.
 - `link/`: the linked binary.
+- `twins.json`: the twin index of [`twins`](#twins).
 - `trail.jsonl`: the [check trail](#check-trail).
 - `perf.jsonl`: the [performance log](#performance-log).
 - `check/<ticket id>/diff.txt`: the diff report of the ticket's last `check`.
+- `check/<ticket id>/port.txt`: the diff report of the ticket's last [`port`](#port) that built.
+- `check/<ticket id>/alternates.json`: what the ticket's last trial of the alternates found, and the input fingerprint it ran on. See [flag claim](#flag-claim).
+- `claim/<ticket id>/`: the checkpoint of the ticket's last [flag claim](#flag-claim).
+  - `<source file name>`: the source that matched under the alternate.
+  - `claim.json`: `ticket`, `unit`, `alternate`, `matched` (every alternate it matched under), `source`, `source_sha256`, `unix`.
 - `search/<ticket id>/`: the ticket's last template round.
   - It holds the round's template.
   - It holds each candidate's score.
@@ -120,6 +163,7 @@ claimed_at:
 ```
 
 - Notes are one line per attempt, appended by `decomp.py note`.
+- A [`port`](#port) that fails or finds a gap appends its own note.
 - Notes are read by the next writer on this ticket and by no one else.
 
 ## Statuses
@@ -129,6 +173,7 @@ claimed_at:
 | `open` | Ready to work | `gen-tickets`, `release` |
 | `claimed` | A writer has it (one claim per unit at a time) | `claim` |
 | `blocked-reference` | Waiting on a shared declaration fix | `release --to blocked-reference` |
+| `blocked-contract` | Parked on a confirmed [flag claim](#flag-claim) until the contract names the unit's flags; never a match | `verify --alternate` (leaves it: `unpark`) |
 | `bytes-match` | Clean build matched every byte; audit pending | `verify` |
 | `matched` | Audit passed; counts toward progress | `audit pass` |
 | `integrated` | Merged into the integration branch | `integrate` |
@@ -141,15 +186,30 @@ Out-of-scope functions (`library`, `compiler`, `asm-origin`, `excluded`) get no 
 
 All lines are JSON, one per line, with Unix times.
 
-- `attempts.jsonl`: `id`, `ticket`, `unix`, `model`, `tier`, `result` (`build-fail`, `differ`, `bytes-match`, `guardrail`, `audit-fail`), `category`, `differ_bytes`, `evidence`, `source_sha256`.
+- `attempts.jsonl`: `id`, `ticket`, `unix`, `model`, `tier`, `result` (`build-fail`, `differ`, `bytes-match`, `guardrail`, `audit-fail`), `category`, `differ_bytes`, `evidence`, `source_sha256`, `debt`.
+  - `model` is what `verify --model` was given: the writer's model, or `twin-port` for a [`port`](#port)'s source, which no model wrote.
+  - `debt` is the count of [debt](GUARDRAILS.md#debt) lines per kind in the source `verify` judged, such as `{"steering": 1, "pointer-arithmetic": 2}`, and `{}` when there is none.
+  - It is also `{}` when `verify` refused the branch for a guarded path, since no source was scanned.
+  - `flag_claim`, the alternate's name, is added only to the attempt of a flag claim that [`verify --alternate`](#verify) confirmed. Its `result` is `differ`.
 - `matches.jsonl`: the **first** verified match per ticket, never rewritten: `ticket`, `unix`, `attempt`, `model`, `size`, `auditor`.
-- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`).
+- `events.jsonl`: `unix`, `ticket` or `ref`, `event` (`integrated`, `revalidated`, `regressed`, `rejected-repair`, `link`, `out-of-order` with a `reason`, `blocked-at-dispatch`, `unblocked`, `flag-claim`, `unparked`).
+  - `blocked-at-dispatch`: [`release --gap-list`](#claim-and-release) blocked the ticket. A block by any other `release` records nothing.
+  - `unblocked`: `release` reopened a `blocked-reference` ticket.
+  - `flag-claim`: [`verify --alternate`](#verify) confirmed a flag claim in a clean tree and parked the ticket.
+  - `unparked`: [`unpark`](#unpark) returned a parked ticket to the coordinator. It holds `unit` and `alternate`.
+  - A `flag-claim` event also holds `unit`, `alternate`, `source_sha256` (the source on the writer's branch), `evidence`, and `attempt`.
+  - Its `evidence` is the path of the diff report of the alternate's build, `ledger/evidence/<attempt id>.<alternate>.txt`.
+  - It is no match: `matches.jsonl` gains nothing.
   - A `link` event also holds `result`: `pass`, `mismatch`, or `fail` when a source unit did not build or the adapter failed.
   - A `link` event also holds `edition`.
   - A `link` event also holds `units`: the units linked from source.
   - A `link` event also holds `source_bytes` and `in_scope_bytes`.
   - Once a file was linked, a `link` event also holds its `sha256` and `size`.
   - A mismatch adds `first_differ`, the first differing file offset.
+- `ports.jsonl`: one record per [`port`](#port) tried: `ticket`, `unix`, `twin`, `donor_sha256`, `result`, `differ_bytes`.
+  - `donor_sha256` is the SHA-256 of the donor's function text, from its marker to the next marker.
+  - `result` is `bytes-match`, `differ`, `build-fail`, `guardrail`, or `name-conflict`.
+  - It is no attempt and no match: only `verify` and `audit` record those.
 
 ## Commands
 
@@ -164,20 +224,27 @@ Commands with detail link to their section below the table.
 | `provision [--tool <name>] [--force]` | Download each tool that has a source, verify it, unpack it. See [provision](#provision) |
 | `inventory [--redo]` | Run the `inventory` adapter, after the full `doctor` checks. See [inventory](#inventory) |
 | `disasm <id>` | Print the original function's disassembly. See [disasm](#disasm) |
+| `alternates <id>` | Build one function under each alternate flag set, to prove the `build` adapter honours the name. See [alternates](#alternates) |
+| `refs <function> [--expect <offset> <kind> <target>]` | Run the reference adapter on one function and check its answer. See [refs](#refs) |
+| `twins [<id>]` | List the groups of twin functions, or one ticket's group. See [twins](#twins) |
+| `port <id>` | Write a matched twin's source to an open twin's writer branch, then build and compare it. See [port](#port) |
+| `port` | List each ready ticket that has a matched twin not yet tried. See [port](#port) |
+| `dossier <id> [--gaps]` | Print what the tool knows about one ticket, or only its unresolved references. See [dossier](#dossier) |
 | `gen-specs`, `gen-tickets` | Write unit specs and tickets from `inventory.json`; existing status and notes survive |
-| `next [--n N] [--first ID --reason TEXT]` | List ready tickets smallest first. See [next](#next) |
+| `next [--n N] [--first ID --reason TEXT]` | List ready tickets: by tier, most open twins first, then smallest. See [next](#next) |
 | `claim <id> --by <name>` / `release <id> [--to <status>]` | Take or give back a ticket. See [claim and release](#claim-and-release) |
-| `check <id> [--category <c>]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
+| `unpark <id> --by <name>` | Return a parked ticket to the coordinator once the contract names its claimed alternate for the unit. See [unpark](#unpark) |
+| `check <id> [--category <c>] [--force]` | Writer's loop: build and diff in the current worktree. See [check](#check) |
 | `search <id> <template file>` | One template round: try every candidate of a template, report the closest. See [search](#search) |
 | `search <id> --stop` | Stop the ticket's background search. See [search](#search) |
 | `search <id> --detail '<choice code>'` | Print one candidate of the ticket's last round. See [search](#search) |
-| `verify <id> --model <m> [--category <c>] [--template-round]` | Rebuild the writer's branch in a clean worktree, compare bytes, record the attempt. See [verify](#verify) |
+| `verify <id> --model <m> [--category <c>] [--template-round] [--alternate <name>]` | Rebuild the writer's branch in a clean worktree, compare bytes, record the attempt. See [verify](#verify) |
 | `audit <id> pass\|fail --auditor <m>` | Record the auditor's verdict; `pass` records the match |
 | `integrate <id>` | Mark a merged match integrated |
 | `revalidate [--ref <branch>] [--header <path>]` | Rebuild matched tickets on a ref; nonzero exit on any regression. See [revalidate](#revalidate) |
 | `revalidate --candidate <c/slug>` | Rebuild every matched ticket on a candidate ref. See [revalidate](#revalidate) |
 | `note <id> <text>` | Append an attempt note to a ticket |
-| `similar <id>` | Closest matched functions by byte pattern, from the tickets `ledger/matches.jsonl` names |
+| `similar <id>` | The solved twins, then the closest matched functions. See [similar](#similar) |
 | `lock <name> --by <n>` / `unlock <name>` | Exclusive lock, used for shared header and symbol map repair. See [lock and unlock](#lock-and-unlock) |
 | `link` | Link the whole binary from the reconstructed source plus raw blocks of the target. See [link](#link) |
 | `report` | Progress, attribution, learning metrics, early warning. See [report](#report) |
@@ -185,10 +252,12 @@ Commands with detail link to their section below the table.
 
 ### Machine checks and exit 6
 
-- `inventory`, `disasm`, `check`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
-- `check`, `search`, and `disasm` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `inventory`, `disasm`, `alternates`, `refs`, `check`, `port`, `search`, `verify`, `revalidate`, and `link` run the `doctor` checks first and run no adapter when they fail.
+- `check`, `port`, `search`, `disasm`, `alternates`, and `refs` skip the `doctor` checks while `toolchain.json`, the target, and the tools' files are unchanged since the last pass.
+- `next`, `twins`, `similar`, `dossier`, and `report` run the `doctor` checks only when they build the twin index with the reference adapter, skip them the same way, and require no compiler.
+  - `report` does not exit 6 when they fail: it leaves its [`twins:` line](#report) out and prints the rest.
 - Exit 6 always means the machine, not the source: no writer fixes it, and no attempt is recorded.
-- `check`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
+- `check`, `port`, `search`, and `verify` also exit 6 for a ticket no result could count for on this machine.
   - The recognised edition's `differs` list names it, or
   - its unit's compiler is missing from `toolchain.json`, listed only for another host, or not provisioned.
 - A compiler that builds only other units does not stop this one.
@@ -209,6 +278,7 @@ Commands with detail link to their section below the table.
 - It is for the skill upgrade.
 - It reads `DECOMP.md` and prints the `decomp.json` keys its lines give, as one JSON line (`template_search`, `fakematch`).
 - An old "Permuter:" line is read as the "Template search:" line.
+- After the JSON it lists each optional key on stderr (`reference`, `leftover_patterns`, `comment_ban_patterns`, `placeholder_patterns`, `alternates`, `unit_alternates`). No contract line is read for one, so it is never part of the JSON.
 - Markdown emphasis on a bullet's name or value (bold, italic, backticks) is ignored.
 - It stops when a line is missing or unclear.
 
@@ -230,22 +300,177 @@ Commands with detail link to their section below the table.
 - It prints the original function's disassembly.
 - It runs the `disasm` adapter with the ticket's expected file and address.
 
+### alternates
+
+- It builds the unit of ticket `<id>`, in the current worktree, once under each [alternate flag set](#alternate-flag-sets), in the contract's order. The pipeline check runs it on its stub's ticket.
+- An alternate's compiler is the one its entry names, else the unit's.
+- Nothing is compared or recorded, and the objects are thrown away.
+- It exits 1, naming the alternate, when the build fails, when the [build adapter](#adapters) does not answer with that name, or when it answers with other flags than the entry's.
+- It exits 6, building nothing, when an alternate's compiler is not usable on this machine.
+- With no alternates it says so, builds nothing, and exits 0.
+
+### refs
+
+- It runs the [reference adapter](#adapters) on one function and prints its JSON as one line.
+- `<function>` is a ticket id. Where no ticket has that name, it is a function of `inventory.json`, by id, key, or address.
+- It exits 1, naming the reference adapter, when the adapter fails or its output is not the expected shape.
+- `--expect <offset> <kind> <target>` also exits 1 unless that reference is among those reported. The pipeline check proves the adapter this way.
+- Without a `reference` key it says there is no reference adapter and exits 0. With `--expect` it exits 1 instead.
+
+### twins
+
+- **Twins** are in-scope functions that are the same code apart from the addresses they call and read.
+- A **group** is every in-scope function of `inventory.json` with the same size, the same masked hash, and the same kinds of reference at the same offsets, as the [reference adapter](#adapters) reports them.
+  - It is exact: there is no closeness threshold.
+  - A function alone in its group has no twins.
+  - An out-of-scope function is in no group.
+- Without a `reference` key, twins are functions of equal size and equal bytes, and the command says once on stderr that the reference adapter is absent.
+- `twins` lists the groups, most members first, then the larger function size.
+  - One line per group: `<size>B <n> members <m> matched: <id> <id> ...`, the ids in address order.
+  - A member is counted as matched while its ticket is `matched`, `integrated`, or `revalidated`.
+  - With no group it prints `no twins`.
+- `twins <id>` lists that ticket's group only, or `<id> has no twins`.
+  - It exits 1 for an id that names no in-scope function.
+- It changes no project file.
+- **The twin index** is `.decomp/twins.json`: on this machine only, never committed, shared by every worktree.
+  - It is built on first use, from `expected/` and one adapter call per in-scope function.
+  - It is built again when `inventory.json` or the `reference` command changes.
+  - An edit inside the adapter's script leaves the command as it was: delete the file to build the index again.
+
+### port
+
+`port <id>` writes a matched twin's source to an open [twin](#twins), with the names that differ replaced, then builds and compares it. It runs no model.
+
+- Run it from the integration checkout, as `verify` is.
+- **A port is an attempt, not a match.** A byte match still passes `verify`, the audit and integration, as a writer's does.
+  - The one-file rule, the guardrail scan and the fakematch rule apply to a ported source unchanged.
+  - `/decomp-run` ports between repair and dispatch: `claim <id> --by twin-port`, `port <id>`, then `verify <id> --model twin-port` on a byte match.
+  - It releases a `gap` to `blocked-reference`, and any other result to `open`.
+- The ticket is `open`, `regressed` or `claimed`, and `port` never changes its status.
+- **Donor.** Only a twin that is `integrated` or `revalidated` is a donor, so a guardrail failure is found once and not copied.
+  - Its source is read from the integration branch.
+  - Among several donors, the first in address order whose source was not yet tried is used.
+- **The text.** It is the donor's function text, from its marker to the next marker (or the end of the file), with the marker naming the ticket.
+  - A comment in it travels with it, a steering comment included.
+- **Pairing.** The two functions' own addresses are paired, then their references by position, as the twin index holds them.
+  - A pair of equal addresses needs no name: both twins refer to the same thing.
+  - Each other address is read as a name from the [symbol map](#symbol-map) on the integration branch.
+  - An address may have a global name, or one private to the function's own unit (`<unit>:<name>`), which is spelled without the unit.
+- **Renaming.** Each donor name is replaced with its recipient name as a whole identifier, and the donor function's name with the recipient's.
+  - A longer identifier that holds the name is left alone, as is any comment or literal.
+  - **A decorated name.** Where the donor's name does not stand in the text as the symbol map spells it, the object file decorates it.
+    - The spelling is then the longest identifier of the text that the donor's name holds, when the recipient's name is the same but for that identifier.
+    - So `_get_c` and `_get_a` are read as `get_c` and `get_a`.
+  - A name found in neither way is replaced nowhere.
+- **Without the reference adapter** the functions have no references in the index, so the body is copied unchanged apart from the function's own name. The command says once on stderr that the adapter is absent.
+- **Where it writes.** A temp worktree of the integration branch holds the unit's source file with the text under the ticket's marker.
+  - Where the file has the marker, the text replaces what stands from it to the next marker.
+  - Where it has none, the text goes in address order: before the first marked function at a higher address, else at the end.
+  - On a byte match the tool commits that one file and starts the ticket's writer branch, `w/<id>`, at the commit. The commit is the tool's, with no model, so it carries no attribution lines.
+  - On any other result it leaves no branch and no file.
+- It builds and compares as [`check`](#check) does, with the same scan, and writes the diff report to `.decomp/check/<ticket id>/port.txt`.
+  - It reads and writes neither the check trail nor the report of `check`, so an [unchanged check](#unchanged-check) is judged as before.
+- It prints one JSON line: `twin` (the donor's id), `result`, `differ_bytes`.
+  - `result` is `bytes-match`, `differ`, `build-fail`, `guardrail`, `gap`, or `name-conflict`.
+  - A port that built adds `report`, and a byte match adds `branch`.
+  - A `guardrail` or `build-fail` prints its message after the line.
+- **A gap** (`gap`): an address that needs a name has none in the symbol map.
+  - The line adds `missing`, the addresses, and nothing is built or written.
+  - The ticket gains the note `gap: a port from twin <id> needs a name in the symbol map for <addresses>`, once.
+  - A gap is not recorded as tried: the port runs again once the map holds the names.
+- **A name conflict** (`name-conflict`): one donor name would become two recipient names, so no renaming can be right.
+  - The line adds `conflict`, which names them, and nothing is built or written.
+  - It is a failed port.
+- **A failed port** (`differ`, `build-fail`, `guardrail`, `name-conflict`) appends a note to the ticket: `port of twin <id>: <result> <n>B`, the bytes differing where the diff ran.
+  - The ticket stays as it was, for a writer, who starts from the twin's source.
+- **Tried once.** Each port that built, and each name conflict, is one record in `ledger/ports.jsonl`.
+  - A second port for the same ticket and donor source is refused as already tried, with exit 1, and builds nothing.
+  - A donor whose source has changed since is a new pair.
+- It also exits 1, building nothing, when:
+  - the ticket has no twins, or none that is audited and integrated with its source on the integration branch
+  - the ticket's status is another than the three above
+  - the branch `w/<id>` exists: a writer's work is never overwritten
+- `port` with no id lists each ready ticket (`open` or `regressed`) that has a donor not yet tried, one per line: `<ticket id> <donor id>`.
+  - It reads the donors' sources from the current checkout, and changes nothing.
+
+### similar
+
+- `similar <id>` lists matched functions to read as a model for the ticket's, 3 unless `--n` says otherwise.
+- One line each: `<closeness> <id> <size>B <source>`, with `twin` at the end of a twin's line.
+- The ticket's [twins](#twins) come first, then the others, each part closest first.
+- **Closeness** is the share of 3-byte runs two functions have in common, of all the runs either has, from 0 to 1.
+  - With the [reference adapter](#adapters) it is computed over the masked bytes, so functions that differ only in the addresses they call and read are as close as equal ones.
+  - Those bytes are the twin index's, which `similar` builds when it is missing or out of date.
+  - Without a `reference` key it is computed over the raw bytes, a twin is a function of equal size and equal bytes, and `similar` says once on stderr that the reference adapter is absent.
+- The candidates are the tickets `ledger/matches.jsonl` names that are still matched. No other ticket file is read.
+- A matched function whose ticket or expected bytes cannot be read is left out.
+- It prints nothing when no matched function is left, or when the ticket has no expected bytes.
+
+### dossier
+
+- `dossier <id>` prints one JSON object on one line, with these fields in this order:
+  - `id`, `unit`, `address`, `size`, `tier`, `status`: the ticket's.
+  - `compiler`: the tool name `decomp.json` gives for the unit's compiler, or `null` when it names none.
+  - `unresolved`: how many of the references have no name.
+  - `references`: in instruction order, each `{"offset", "kind", "target", "name"}`, as the [reference adapter](#adapters) reports them, with `name` from the [symbol map](#symbol-map) or `null`.
+  - `strings`: each `data` reference the adapter gave a `text`, as `{"offset", "target", "text"}`, the text without its surrounding white space.
+  - `twins`: the ticket's [twin](#twins) group, itself included, each `{"id", "status"}`. Empty when it has no twins.
+  - `similar`: the functions [`similar`](#similar) lists, each `{"closeness", "id", "size", "source", "twin"}`.
+  - `last_check`: `{"result", "category", "differ_bytes", "report"}` of the ticket's latest `check` in the [check trail](#check-trail), or `null`. `category` is `null` when none was given, `report` when the report is gone.
+  - `search_open` and `search_reason`: the [gate](#the-gate), as `check` prints it.
+  - `notes`: `{"count", "latest"}` of the ticket's attempt notes.
+- A reference has a name when the symbol map holds its target's address under a global name or one private to the ticket's unit. A global name comes first.
+- Without a `reference` key, `unresolved`, `references`, and `strings` are `"unavailable"`, and every other field is printed.
+- `dossier <id> --gaps` prints only the unresolved references, one line each: `<target> <offset> <kind>`.
+  - No output and exit 0 means there are none.
+  - Without a `reference` key it prints nothing on stdout, says on stderr that they cannot be listed, and exits 0.
+- It takes references and twins from the [twin index](#twins).
+- It builds nothing and changes no project file. All it may write is this machine's cache under `.decomp/`.
+- It exits 1 for a ticket that names no in-scope function of `inventory.json`.
+
 ### next
 
-- It lists ready tickets smallest first: tier, then size, then address.
-- `--first` lists that ready ticket first and records an `out-of-order` event.
+- It lists ready tickets by tier, then open [twins](#twins) (most first), then size, then address, one ticket per unit.
+  - A ticket's open twins are the other members of its group that are not `matched`, `integrated` or `revalidated`.
+- **A ticket awaiting a port is not listed.** It has a donor not yet tried, as [`port`](#port) with no id lists it, so a writer is not sent to what a port may settle.
+  - It is listed once that port was tried and failed.
+  - The donors' sources are read from the current checkout, so run `next` from the integration checkout.
+- With no twin groups the order is tier, then size, then address, and no ticket is held.
+  - Where an in-scope function has no expected bytes, `next` says so on stderr and uses that order.
+- It builds the [twin index](#twins) when it is missing or out of date.
+  - Without a `reference` key it says once on stderr that the reference adapter is absent.
+- `--first` lists that ready ticket first and records an `out-of-order` event. It is refused for a ticket awaiting a port.
+- A `blocked-contract` ticket is never listed, and `--first` refuses it. It holds no claim, so its unit's other tickets are listed, one writer per unit as ever.
 
 ### claim and release
 
 - `claim` and `release` take or give back a ticket.
 - `release` also ends the ticket's [background search](#background-search) and drops what it found.
-- `release` also removes the ticket's `check` report and its winning sources.
+- `release` also removes the ticket's `check` and `port` reports, what its last trial of the alternates found, and its winning sources.
+- `release` keeps the checkpoint of a [flag claim](#flag-claim).
+- `release <id> --to blocked-reference --gap-list` blocks a claimed ticket for its [gap list](#dossier). `/decomp-run` uses it at dispatch, and starts no writer for the ticket.
+  - It appends one note, `gap: ` then the lines of `dossier <id> --gaps` joined by `; `.
+  - It records a `blocked-at-dispatch` event, which [`report`](#report) counts.
+  - It exits 1 and changes nothing when the list is empty, as it is without a `reference` key, or when `--to` is not `blocked-reference`.
+
+### unpark
+
+- `unpark <id> --by <name>` moves a `blocked-contract` ticket to `claimed`, held by the coordinator, and records an `unparked` event.
+- It does this only when the contract's `unit_alternates` names, for the ticket's unit, the alternate in the ticket's latest `flag-claim` event.
+  - Otherwise it exits 1 and changes nothing: the ticket stays `blocked-contract`, and `report` still lists its claim. That covers a unit whose flags did not change, a unit moved to another alternate than the claimed one, and a ticket that is not parked.
+- It takes the unit's lock as `claim` does, and exits 3 when another writer holds the unit.
+- It builds nothing, judges nothing and records no match. The coordinator then runs the ordinary [`verify`](#verify) and audit on the kept branch `w/<id>`, which build under the unit's flags.
+  - A branch that matches there is an ordinary match, audited and integrated like any other.
+  - A branch that does not is released to `open` with `release`, as after any difference, and no match is recorded.
+- A claim against an alternate the user did not accept is never unparked.
 
 ### check
 
 - It is the writer's loop: build and diff in the current worktree.
 - It records nothing in the ledger.
-- It appends one record to the [check trail](#check-trail).
+- It appends one record to the [check trail](#check-trail), unless it is [unchanged](#unchanged-check).
+- `--force` builds even when the check would be unchanged.
+- `--alternates` asks for the alternates to be tried on a difference. See [flag claim](#flag-claim).
 - `--category` is the writer's reading of the first difference, one of the mismatch categories.
 - Any other category is refused before anything runs.
 - It prints one JSON line with these fields:
@@ -254,8 +479,62 @@ Commands with detail link to their section below the table.
   - `report`: the path of the diff report, `.decomp/check/<ticket id>/diff.txt`
   - `search_open`: whether [the gate](#the-gate) is open for this ticket
   - `search_reason`
-- The report path is one per ticket: each `check` of the ticket replaces the report.
+  - `debt`: the [debt](GUARDRAILS.md#debt) in the unit's source, a list of `{"kind", "line", "text"}` by line number, empty when there is none
+  - `alternates_tried`, `alternates_skipped`, and `flag_claim`, only when the alternates were tried on these inputs. See [flag claim](#flag-claim).
+- `debt` covers the whole unit file and no header. It changes neither `result` nor the exit status.
+- A unit source that defines a type whose name a file under `include/` defines is refused with `guardrail` ([guardrail 5](GUARDRAILS.md)), whether or not the source includes that file.
+- The contract's [pattern lists](#pattern-lists) add two refusals, in the unit's source and in every project header it includes ([guardrails 9 and 10](GUARDRAILS.md)), and the `placeholder-name` debt of the unit's source.
+- The report path is one per ticket: each `check` of the ticket that builds replaces the report.
 - The file exists after every `check`, and is empty when the diff did not run (a guardrail refusal, a build failure).
+
+#### Unchanged check
+
+A `check` whose inputs are those of the earlier one builds nothing.
+
+- The input fingerprint is one hash over what decides the result:
+  - the unit's source text, and every project header it includes, directly or through another header
+  - the shared type names the source defines again, so a header it does not include counts too
+  - the symbol map, the ticket's expected file and address
+  - the unit's compiler, and the commands and rules in `decomp.json`, its `alternates` among them: a change to the alternates builds again
+  - every file under `tools/`, so a changed adapter script builds
+  - the machine's environment stamp (`toolchain.json`, the target, and the tools' files)
+- The category is not part of it.
+- The check is unchanged when all of these hold:
+  - the fingerprint equals that of the ticket's latest `check` record on this machine
+  - the diff report on disk is the one that check left
+- It then runs no adapter for the contract's build or its diff, and adds nothing to the check trail.
+- It prints the earlier `result`, `differ_bytes`, `report` and `debt`, with the same exit status.
+- Every result is replayed this way, `guardrail` and `build-fail` included.
+- A replayed `guardrail` or `build-fail` prints that check's stored message again, after the JSON line.
+- `search_open` and `search_reason` are computed as usual.
+- It adds `unchanged: true`, and a `note` telling the writer to make a change or stop.
+- A `--category` that differs from the earlier check's updates nothing, and the `note` says it was not updated.
+- A category is the reading of a difference, so it stays with the attempt that produced the difference.
+- It replays what the earlier trial of the alternates found, the `flag_claim` and its line included, and builds nothing.
+- When the alternates were not yet tried on these inputs and the writer now asks for them, it builds once under each. The `note` says so, and it is still no attempt.
+
+#### Flag claim
+
+A flag claim is evidence that a unit's flags are wrong: the writer's source equals the original in every byte under one of the contract's [alternate flag sets](#alternate-flag-sets). It is never a match.
+
+- `check` tries the alternates only when its result is `differ`, and only when one of these holds:
+  - the writer passed `--category optimization`
+  - the ticket's last 3 attempts show no fall in `differ_bytes`, by the rule that opens [the gate](#the-gate)
+  - the writer passed `--alternates`
+- A `bytes-match`, a `build-fail`, and a `guardrail` try none. A contract with no alternates tries none, and `check` is as it was.
+- A trial is one build and one comparison per alternate, in the contract's order, of the source as the worktree holds it.
+  - An alternate's compiler is the one its entry names, else the unit's.
+  - An alternate whose compiler is not usable on this machine is skipped and named in `alternates_skipped`. The check goes on.
+  - A build that fails under an alternate is no match under it.
+  - The diff reports of these builds are thrown away: the ticket's report stays that of the contract's build.
+- The alternates are tried once per [input fingerprint](#unchanged-check). `--force` drops what the last trial found, so they are tried again when one of the three holds.
+- `alternates_tried` lists the alternates that were built.
+- `flag_claim` is the name of the first alternate, in the contract's order, whose build equals the original in every byte. It is absent when none does.
+- With a claim, `result` stays `differ`, and `differ_bytes` and the report stay those of the contract's build. The trail record is that of any differing check.
+- After the JSON line, a claim prints one line telling the writer to stop, commit, and report `local: differ`, category `optimization`, with the alternate's name.
+- The tool keeps the claim's checkpoint in `.decomp/claim/<ticket id>/`: the source that matched, and `claim.json` with its hash. A later claim of the ticket replaces it. A check without a claim leaves it.
+- A claim never opens template search: see [the gate](#the-gate). `search` never builds under an alternate.
+- `check` records nothing in the ledger and changes no status. Only [`verify --alternate`](#verify), in a clean tree, records a claim.
 
 ### search
 
@@ -286,12 +565,33 @@ Commands with detail link to their section below the table.
   - `unix`.
 - The fields of `attempts.jsonl` are unchanged.
 - It refuses, recording nothing, when this machine keeps no round for the ticket.
+- `--alternate <name>` confirms a writer's [flag claim](#flag-claim). The coordinator passes the alternate the writer reported.
+  - It exits 1, building and recording nothing, for a name the contract's [alternates](#alternate-flag-sets) do not list.
+  - It exits 6, building and recording nothing, when the alternate's compiler is not usable on this machine.
+  - The guarded-path check, the guardrail scan and the contract's build run first, as without the option.
+  - A `bytes-match` under the contract's flags is an ordinary match. Nothing is built under the alternate and no claim is recorded.
+  - A `guardrail` or a `build-fail` is an ordinary one too, with no build under the alternate.
+  - On a `differ` it builds the same clean tree once under the alternate and compares.
+  - When that build differs or fails, no claim is recorded and nothing of it is kept: the attempt is an ordinary difference.
+  - When it equals the original in every byte, the claim is confirmed. The attempt is still recorded as `differ`, with `flag_claim`.
+  - A confirmed claim records a `flag-claim` event (see [Records](#records)) and moves the ticket from `claimed` to `blocked-contract`.
+  - That move ends the ticket's claim and frees its unit. The writer's branch is left as it is: it holds the source the claim proves.
+  - The JSON line gains `flag_claim` (the name, or `null` when no claim was confirmed) and, on a confirmed claim, `status`.
+  - The exit is 4 with or without a claim, as for any difference: a flag claim is never a match.
+  - A `blocked-contract` ticket is refused by `claim`, `release`, `audit` and `integrate`, and no count takes it for a match.
+- Without `--alternate`, `verify` is as it was: nothing is built under an alternate, and its output and records gain no field.
 
 ### revalidate
 
 - `revalidate [--ref <branch>] [--header <path>]` rebuilds matched tickets on a ref.
 - With `--header`, it rebuilds only those that include that header, directly or through another.
 - It exits nonzero on any regression.
+- A [refusal](GUARDRAILS.md#debt) rule that a matched ticket trips is [`legacy` debt](GUARDRAILS.md#debt), never a regression by itself.
+  - The ticket is still rebuilt, and while its bytes match it prints `LEGACY <id> on <ref>: <refusal>`, one line per refusal.
+  - It moves and exits as for any match, and records nothing about the debt.
+  - Bytes that differ, or a build that fails, are a regression.
+  - On a repair or candidate ref, a violation the integration branch's files do not already hold, judged by the ref's rules and shared types, is a `guardrail` regression.
+  - A ticket with no single marker is a regression too.
 - A repair ref may touch only `include/` and `symbols.json`.
 - It prints `SKIPPED` for each ticket no result could count for on this machine (see [Machine checks and exit 6](#machine-checks-and-exit-6)).
 - On the integration branch it leaves a skipped ticket's status alone and still exits 0.
@@ -334,12 +634,12 @@ Commands with detail link to their section below the table.
 ### report
 
 - It prints progress, attribution, learning metrics, and early warning.
-- It regenerates `OPEN.md` and checks `PATTERNS.md`.
+- It regenerates `OPEN.md` and `DEBT.md` and checks `PATTERNS.md`.
 - It prints one `claims:` line after the `status:` line.
   - The line lists each `claimed`, `bytes-match` or `matched` ticket with its claimant (`<id> <claimant>`, comma-separated), or `none`.
 - It prints one `state:` line computed from ticket statuses.
   - `finished`: every in-scope ticket is `revalidated`.
-  - `stuck`: not finished, and every remaining ticket is `blocked-reference` or `regressed`.
+  - `stuck`: not finished, and every remaining ticket is `blocked-reference`, `blocked-contract` or `regressed`.
   - `more`: anything else.
 - It prints one `milestone:` line.
   - It says `due` when the in-scope bytes of units fully matched reach the link milestone.
@@ -348,6 +648,33 @@ Commands with detail link to their section below the table.
   - Otherwise it says `not due`.
   - The line gives those bytes and the milestone size.
   - It never says `due` when `link_unavailable` is set.
+- It prints one `twins:` line after the `milestone:` line: `<n> groups, <n> open with a matched twin, <n> matched by port`.
+  - The groups are those of [`twins`](#twins). A project with none reads zero.
+  - An open function with a matched twin is a ticket that is not `matched`, `integrated`, or `revalidated`, in a group where another is.
+  - A match by port is a ticket in one of those three statuses whose latest `bytes-match` record in `ledger/attempts.jsonl` has the model `twin-port`.
+  - A port that the audit refused, with a writer's match after it, is not one.
+  - Without a `reference` key it counts the byte-identical groups, and `report` says once on stderr that the reference adapter is absent.
+  - The line is left out, with the reason on stderr and the rest of `report` as it is, when an in-scope function has no expected bytes or the [twin index](#twins) cannot be built.
+- It prints one `gaps:` line: `<n> blocked at dispatch by the gap list`.
+  - It counts the `blocked-reference` tickets whose latest `blocked-at-dispatch` or `unblocked` event is `blocked-at-dispatch`.
+  - A gap a writer or `port` reported is not counted, and a reopened ticket leaves the count.
+- It prints flag-claim lines after the `gaps:` line, and none for a project with no open claim.
+  - A claim is open while its ticket is `blocked-contract`, under the ticket's latest `flag-claim` event.
+  - One `flag-claim:` line per unit with open claims: `flag-claim: <unit> | <alternate>: <tickets> | matched under own flags: <n>`, with one `<alternate>: <tickets>` part per alternate, in name order.
+  - `<n>` counts the unit's `matched`, `integrated` and `revalidated` tickets, which were built under the unit's own flags.
+  - A unit with claims and `<n>` above zero ends its line with `| SUSPECT-BOUNDARY`: a unit is one original source file and has one flag set, so the boundary is in doubt, not only the flags.
+  - One `FLAG-CLAIM:` line follows, naming the parked tickets and units and telling the user to run `/decomp-setup`.
+  - A parked ticket is never counted as matched.
+- The early warning is one `EARLY-WARNING:` line, printed when at least 10 TINY or SMALL attempts exist and none matched.
+  - When the contract lists alternates, the line says to test them first and names them, in the contract's order.
+  - With none listed, it reads as it always has.
+- It prints one `debt:` line: `steering <n>, pointer-arithmetic <n>, placeholder-name <n>, legacy <n> (<n> matched functions affected)`.
+  - Each count is the number of matched tickets that carry that kind. The last number is the matched tickets that carry any.
+  - It is computed at report time from the source of the integration branch, not from the ledger: a line removed there leaves the count and `DEBT.md` at the next `report`.
+  - Each unit's source is read and scanned once. A debt line belongs to the function whose `@decomp` marker precedes it, and a ticket whose marker the source does not hold carries none.
+  - A matched ticket that trips a refusal rule now carries `legacy`. Open and claimed tickets are not counted.
+  - A project with no debt reads zero for every kind. The percentages of `bytes:` and `functions:` are not changed by debt.
+- `DEBT.md` is written by `report` and holds one section per kind (`steering`, `pointer-arithmetic`, `placeholder-name`, `legacy`) with the count and the ticket ids, or `None.`. A ticket stands under each kind it carries.
 - The milestone is `link_milestone` in `decomp.json`, mirrored in the contract's Tracking section.
 - It is a percentage of the in-scope bytes (`"10%"`) or a byte count (`65536`), used as given.
 - Without it, the milestone is 5% of the in-scope bytes with a floor of 16 KB (16384 B).
@@ -455,7 +782,7 @@ A **template** is the unit's whole source file, `@decomp` marker included, with 
 #### Likelihood from closeness and history
 
 - Closeness to solved functions raises a likelihood.
-- An alternative written as one of the 3 matched functions `similar` ranks closest is written has its likelihood multiplied by 1 plus that function's closeness.
+- An alternative written as one of the first 3 matched functions [`similar`](#similar) lists is written has its likelihood multiplied by 1 plus that function's closeness.
 - "Is written" means the same keywords and punctuation, any names and numbers, two tokens or more.
 - That does not apply when every alternative of its choice point is so written.
 - The candidates for those 3 are the tickets `ledger/matches.jsonl` names that are still matched.
@@ -913,14 +1240,17 @@ The summary is one JSON line, capped at about 600 tokens, that never holds candi
 
 ### Check trail
 
-`.decomp/trail.jsonl` holds one JSON line per `check` run and per template round.
+`.decomp/trail.jsonl` holds one JSON line per `check` run that is not [unchanged](#unchanged-check), and per template round.
 
 - It is for this machine only: it is never committed, and every worktree of the checkout shares it.
 - The committed ledger still gets one record per writer return, through `verify`.
 - Fields: `unix`, `ticket`, `by` (`check` or `search`), `result`, `differ_bytes`, `category`.
+- A `check` record also holds `fingerprint`, its [input fingerprint](#unchanged-check), and `report_sha256`, the hash of the diff report it left.
+- A `check` record also holds `message`, the text printed after its JSON line (empty on `bytes-match` and `differ`), which an unchanged check prints again.
+- A record without a `fingerprint` (an older tool's) never makes a check unchanged.
 - A `check` records the `--category` it was given, `build-fail` when the build failed and none was given, and no category on a match.
 - A template round records its best candidate's `result` and `differ_bytes`, and the category of the attempt before it.
-- A run that exits 6, a refused `check` or `search`, and a `search` round marked `repeat`, add nothing.
+- A run that exits 6, a refused `check` or `search`, an unchanged `check`, and a `search` round marked `repeat`, add nothing.
 
 ### Adapter notices
 
@@ -1046,10 +1376,11 @@ The first rule below that applies decides:
 1. Closed when `template_search` is false in `decomp.json`.
 2. Closed for a TINY ticket.
 3. Closed before the ticket's first `check` on this machine, and when the latest `check` matched.
-4. Closed when the latest trail record's category is `reference-gap`, `data-layout`, `calling-convention`, `optimization`, `unit-order`, or `build-fail`: these need a stop or a report, which no template fixes.
-5. Open when that category is `register-allocation`, `statement-order`, or `expression-shape`.
-6. Open after 3 attempts with no fall in `differ_bytes`: none of the ticket's last 3 trail records is lower than the first of them, and the latest holds a count.
-7. Closed otherwise.
+4. Closed when the ticket's latest `check` made a [flag claim](#flag-claim): its source matches under an alternate, which no template fixes.
+5. Closed when the latest trail record's category is `reference-gap`, `data-layout`, `calling-convention`, `optimization`, `unit-order`, or `build-fail`: these need a stop or a report, which no template fixes.
+6. Open when that category is `register-allocation`, `statement-order`, or `expression-shape`.
+7. Open after 3 attempts with no fall in `differ_bytes`: none of the ticket's last 3 trail records is lower than the first of them, and the latest holds a count.
+8. Closed otherwise.
 
 ## Change flow
 
@@ -1083,7 +1414,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 `/decomp-setup` writes these for the project's format and toolchain.
 
 - Each is a command in `decomp.json`, run from a worktree root, with `{placeholders}` filled from the ticket.
-- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
+- Adapters are run only through `decomp.py` (`inventory`, `disasm`, `alternates`, `refs`, `twins`, `similar`, `dossier`, `link`, and the commands that build and diff), never directly: that is what gives each one its environment.
 - Every command also gets `{tools}` (the `tools/` folder of the tree being built) and `{python}` (the interpreter running `decomp.py`).
 - A brace that is not a placeholder stays as written.
 - `decomp.py` gives each one the target's path as `DECOMP_TARGET`.
@@ -1098,8 +1429,14 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - A function may add `expected` (its expected file, when not `expected/<key>.bin`).
   - `scope` is `in`, `library`, `compiler`, `asm-origin`, or `excluded`.
   - `size` follows the tier rule.
-- **build** (`{source}`, `{unit}`, `{obj}`, `{compiler}`): compiles one unit with the contract's compiler and flags.
+- **build** (`{source}`, `{unit}`, `{obj}`, `{compiler}`, `{alternate}`): compiles one unit with the contract's compiler and flags.
   - `{compiler}` is the tool name from `toolchain.json` that builds this unit: `decomp.json`'s `compiler`, or the unit's entry in `unit_compilers`.
+  - `{alternate}` is empty, or the name of an [alternate flag set](#alternate-flag-sets).
+  - Empty: build with the contract's flags, as without the placeholder.
+  - A name: build with that set's flags in place of the unit's. A set with no `flags` keeps the unit's.
+  - Only `alternates`, the trial of a [flag claim](#flag-claim), [`verify --alternate`](#verify), and a unit the contract's [`unit_alternates`](#unit-alternates) names pass a name. The last passes it in every build of that unit.
+  - Under a name, `{compiler}` is the set's compiler where it names one.
+  - Given a name, it also prints one JSON line on stdout once the build succeeds: `{"alternate": "<name>", "flags": "<the set's flags it built with>"}`, `flags` only where the set has them. It fails on a name it does not know.
   - Exit nonzero on failure, errors on stderr.
 - **build_batch** (optional; `{sources}`, `{objdir}`, `{unit}`, `{compiler}`): compiles several candidates of one unit in one compiler call, with the same compiler and flags as `build`.
   - `{sources}` is the candidates' paths, each in double quotes, separated by spaces.
@@ -1129,6 +1466,17 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
   - Where it does, `/decomp-setup` writes an adapter that prints both, and its pipeline check proves it.
 - **disasm** (`{expected}`, `{address}`): prints the original function's disassembly.
   - `decomp.py disasm <id>` fills the placeholders from the ticket.
+- **reference** (optional; `{expected}`, `{address}`): says what one original function refers to. Everything that depends on the architecture or the format in this lives here.
+  - It prints one JSON object on one line: `{"masked_sha256": "<64 hex digits>", "masked_bytes": "<hex>", "references": [{"offset": 1, "kind": "call", "target": "0x00412340"}]}`.
+  - `masked_sha256` is the lower-case SHA-256 of the function's bytes with every operand that encodes another symbol's address zeroed. An operand is what the [default relocation policy](#default-relocation-policy) calls one: only its bits are zeroed.
+  - `masked_bytes` is those same bytes in hex, all of the function's, which [`similar`](#similar) compares.
+  - `references` lists those operands in order of `offset`, and is empty when the function has none.
+  - `offset` is the operand's byte offset in the function, a whole number.
+  - `kind` is `call`, `jump`, or `data`.
+  - `target` is the address the operand refers to, resolved (never a displacement), written the way `inventory.json` writes an address.
+  - A reference may add `text`, a JSON string, where its target holds a string. [`dossier`](#dossier) shows it for `data` references. An adapter that never prints it passes the pipeline check.
+  - The [twin index](#twins) keeps the text with the reference, so an adapter that starts to print it needs the index built again.
+  - Exit nonzero on failure.
 - **link** (`{plan}`, `{out}`): links one whole file with the contract's linker and linker flags and writes it to `{out}`.
   - `{plan}` is a JSON file: `{"objects": [{"unit", "source", "obj", "functions": [{"id", "address", "offset", "size"}]}], "blocks": [{"offset", "size"}], "output"}`.
   - Each object is a unit built by the `build` adapter, whose functions go at their file offsets.
@@ -1144,7 +1492,7 @@ Every change to a path a tag freezes (a contract change, a skill upgrade, an inv
 
 ## Symbol map
 
-`symbols.json` is one JSON object. The tool passes its path to the `diff` adapter and reads nothing in it, so these are the conventions the adapter and `decomp-reference` share:
+`symbols.json` is one JSON object. The tool passes its path to the `diff` adapter, and reads it only to name the references of a [`dossier`](#dossier). These are the conventions the adapter and `decomp-reference` share:
 
 - **Global symbol**: its name as the object file spells it, to its address in the original: `{"_memcpy": "0x00412340"}`. An address is written the way `inventory.json` writes it, prefix included.
 - **Symbol private to a unit** (a `static`, a compiler-generated label): `<unit>:<name>`, so two units' statics of the same name do not collide: `{"u0007:helper": "0x00418A10"}`.

@@ -43,6 +43,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -451,6 +452,83 @@ def test_scan_passes_toolchain_and_commented_includes(base):
     expect_match(Project(base, source=src))
 
 
+# ---------- debt: accepted, counted and listed ----------
+
+FAKEMATCH_LINE = "int dummy; /* fakematch: keep a register */"
+
+
+def owed(kind, line, text):
+    return {"kind": kind, "line": line, "text": text}
+
+
+def test_debt_lists_a_steering_line_where_the_rule_allows_it(base):
+    for d, line in each(base, [FAKEMATCH_LINE, "int dummy; // fakematch: keep a register"]):
+        _, out = expect_match(Project(d, source=CLEAN + line + "\n", config={"fakematch": "allowed"}))
+        expect(out["debt"] == [owed("steering", 3, line)], f"the steering line is debt: {out}")
+
+
+def test_debt_steering_is_refused_when_fakematch_is_forbidden(base):
+    p = Project(base, source=CLEAN + FAKEMATCH_LINE + "\n")
+    expect_guardrail(p, "fakematch", FAKEMATCH_LINE)
+    expect(checked(p)["debt"] == [], "a refusal is not debt")
+
+
+def test_debt_is_empty_for_a_source_without_any(base):
+    lines = ['const char *s = "fakematch: no";',
+             "char *at = (char *)p + 4;",                      # no second cast, no dereference
+             "int b = *((char *)p + 4);",                      # one cast
+             "int n = (int)((char *)p + 4);",                  # an address, not a field
+             "int *q = (int *)((char *)p + 4);",               # never dereferenced
+             "int e = *(int *)((char *)p + i * 4);",           # an index, not a constant
+             "int w = *(int *)((short *)p + 4);",              # not a byte pointer
+             "int m = x * (int)((char *)p + 4);",              # a product, not a dereference
+             "int c = *(int *)(find((char *)p) + 4);"]         # the byte pointer is an argument
+    _, out = expect_match(Project(base, source=CLEAN + "\n".join(lines) + "\n"))
+    expect(out["debt"] == [], f"none of these is debt: {out}")
+
+
+def test_debt_lists_a_field_reached_by_pointer_arithmetic(base):
+    lines = ["int a = *(int *)((char *)p + 0x10);",
+             "int b = *((int *)((unsigned char *)&obj - 4u));",
+             "int c = ((struct S *)((signed char *)p->next[i] + 8))->x;",
+             "int d = ((int *)(((const char *)(p)) + 2 * sizeof(int)))[0];",
+             "*(volatile short *)(4 + (uint8_t *)p) = 0;",
+             "int f = *reinterpret_cast<int *>(reinterpret_cast<char *>(p) + 12);",
+             "int g = *(int *)((u8 *)p + i * 4 + 8);",
+             "int h = *(int *)((Byte *)p + 8);"]
+    headers = {"types.h": "typedef unsigned char u8;\ntypedef u8 Byte;\n"}
+    source = CLEAN + '#include "types.h"\n' + "\n".join(lines) + "\n"
+    _, out = expect_match(Project(base, source=source, headers=headers))
+    expect(out["debt"] == [owed("pointer-arithmetic", n, line) for n, line in enumerate(lines, 4)],
+           f"each line is debt: {out}")
+
+
+def test_debt_ignores_pointer_arithmetic_in_a_comment_or_a_string(base):
+    text = "*(int *)((char *)p + 4)"
+    source = CLEAN + f'/* {text} */\n// {text}\nconst char *s = "{text}";\n'
+    _, out = expect_match(Project(base, source=source))
+    expect(out["debt"] == [], f"text that is not code is not debt: {out}")
+
+
+def test_debt_is_replayed_by_an_unchanged_check(base):
+    p, builds = logged_project(base, source=STUCK + FAKEMATCH_LINE + "\n", config={"fakematch": "allowed"})
+    first = checked(p)
+    again = checked(p)
+    expect(again["unchanged"] is True and builds() == 1, f"nothing was built: {again}")
+    expect(again["debt"] == first["debt"] == [owed("steering", 3, FAKEMATCH_LINE)], f"the same debt: {again}")
+
+
+def test_debt_is_counted_in_the_attempt_record_and_changes_no_result(base):
+    field = "int a = *(int *)((char *)p + 4);\n"
+    source = CLEAN + field + field + FAKEMATCH_LINE + "\n"
+    for name, text, want in (("owing", source, {"pointer-arithmetic": 2, "steering": 1}), ("clean", CLEAN + "\n", {})):
+        p = Project(sub(base, name), status="claimed", config={"fakematch": "allowed"})
+        p.branch(f"w/{TID}", {SOURCE: text})
+        r = p.run("verify", TID, "--model", "m")
+        expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, f"{name}: debt blocks no match", r)
+        expect(p.lines("attempts.jsonl")[-1]["debt"] == want, f"{name}: the count per kind: {p.lines('attempts.jsonl')}")
+
+
 def test_revalidate_header_reaches_tickets_through_a_chain(base):
     p = Project(base, status="matched", source=MARK + '#include "outer.h"\nint f(void) { return K; }\n',
                 config={"build": BUILD.replace("open(sys.argv[1]).read()", "open('include/keep.h').read()")},
@@ -460,6 +538,238 @@ def test_revalidate_header_reaches_tickets_through_a_chain(base):
     expect(r.returncode == 5 and f"REGRESSED {TID}" in r.stdout, "the ticket includes the header through another", r)
 
 
+# ---------- guardrail 5: a unit's own copy of a shared type ----------
+
+SHARED_TYPES = """#pragma once
+struct Point { int x; int y; };
+class Widget : public Base { int id; };
+union Value { int i; float f; };
+enum Color { RED, GREEN };
+enum class Mode : unsigned char { A, B };
+typedef unsigned long Handle;
+typedef struct { int w; int h; } Size;
+typedef void (__stdcall *Callback)(int, int);
+typedef int Row[4], *RowPtr;
+using Index = unsigned int;
+struct Outer { enum Inner { C }; typedef int size_type; };
+typedef struct Opaque Opaque;
+struct Later;
+"""
+
+
+def copying(base, line, **kw):
+    return Project(base, source=CLEAN + line + "\n", headers={"shared.h": SHARED_TYPES}, **kw)
+
+
+def test_shared_type_struct_copy_is_refused_with_its_line(base):
+    line = "struct Point { int x; };"
+    expect_guardrail(copying(base, line), "line 3", "Point", "shared header", line)
+
+
+def test_shared_type_copy_of_every_kind_is_refused(base):
+    lines = ["class Widget { int id; };",
+             "union Value { int i; };",
+             "enum Color { RED };",
+             "enum class Mode : int { A };",
+             "typedef unsigned int Handle;",
+             "typedef struct tagSize { int w; } Size;",
+             "typedef struct Point { int x; } PointAlias;",
+             "typedef void (*Callback)(int);",
+             "typedef int Row[8];",
+             "typedef char *Name, **RowPtr;",
+             "using Index = int;",
+             "struct Opaque { int x; };",
+             "void g(void) { struct Point { int x; } p; }"]
+    for d, line in each(base, lines):
+        expect_guardrail(copying(d, line), "shared header", line)
+
+
+def test_shared_type_use_and_forward_declaration_are_accepted(base):
+    lines = ["struct Local { struct Point at; Color tint; };",
+             "typedef Handle LocalHandle;",
+             "typedef struct Point Point;",
+             "using Widget = ::Widget;",
+             "struct Point; class Widget; union Value; enum class Mode : int;",
+             "struct Point origin = {0, 0};",
+             "struct Point *find(Handle h) { return 0; }",
+             "struct Point corner{1, 2};",
+             "int n = sizeof(struct Point);",
+             "template <class Widget> void h(Widget w) { }",
+             "struct Mine { enum Color { BLUE }; typedef int Handle; };",
+             "struct Inner { int x; }; typedef int size_type;",   # nested in the header: Outer's own names
+             "struct Later { int x; };"]                          # the header only declares it
+    expect_match(copying(base, "\n".join(lines)))
+
+
+def test_shared_type_name_in_a_comment_or_a_string_is_ignored(base):
+    text = "struct Point { int x; }; typedef int Handle;"
+    expect_match(copying(base, f'/* {text} */\n// {text}\nconst char *s = "{text}";'))
+
+
+def test_shared_type_check_builds_again_once_a_header_defines_the_name(base):
+    p = Project(base, source=CLEAN + "struct Late { int x; };\n")  # no include reaches the header below
+    expect_match(p)
+    p.write("include/late.h", "struct Late { int x; };\n")
+    expect_guardrail(p, "Late")
+
+
+def test_shared_type_copy_in_a_search_candidate_is_not_built(base):
+    p = search_project(base, headers={"shared.h": SHARED_TYPES})
+    r, out = search(p, in_function("PERM_GENERAL(struct Point { int x; };, int right_a;)"))
+    expect(out is not None and out["counts"]["guardrail"] == 1, "the copy is refused as in check", r)
+
+
+def test_revalidate_reports_a_newly_tripped_rule_as_legacy_debt(base):
+    p = copying(base, "struct Point { int x; };", status="integrated")
+    r = p.run("revalidate")
+    expect(r.returncode == 0 and "REGRESSED" not in r.stdout, "a rule switched on later is no regression", r)
+    expect(f"LEGACY {TID} on main: " in r.stdout and "struct Point { int x; };" in r.stdout,
+           "the legacy debt names the ticket and quotes the line", r)
+    expect(p.status() == "revalidated", "the match stands", r)
+
+
+def test_revalidate_with_a_tripped_rule_and_other_bytes_is_a_regression(base):
+    p = Project(base, status="integrated", source=STUCK + "struct Point { int x; };\n",
+                headers={"shared.h": SHARED_TYPES})
+    r = p.run("revalidate")
+    expect(r.returncode == 5 and f"REGRESSED {TID} on main: differ 3" in r.stdout, "bytes that differ regress", r)
+    expect("LEGACY" not in r.stdout and p.status() == "regressed", "a regression is not debt", r)
+
+
+def test_revalidate_candidate_that_switches_a_rule_on_reports_legacy_debt(base):
+    p = started_project(base, source=CLEAN + "int goto_not; void g(void) { goto end; end:; }\n")
+    p.branch("c/flags", {"decomp.json": config_with(p, banned=[r"\bgoto\b"])})
+    r = p.run("revalidate", "--candidate", "c/flags")
+    expect(r.returncode == 0 and f"LEGACY {TID} on c/flags: " in r.stdout and "contract ban" in r.stdout,
+           "turning a rule on cannot undo a match", r)
+    expect_nothing_recorded(p, r)
+
+
+def test_revalidate_repair_that_adds_a_copied_type_to_a_header_is_legacy_debt(base):
+    p = Project(base, status="matched", source=CLEAN + "struct Late { int x; };\n")
+    p.branch("r/types", {"include/late.h": "struct Late { int x; };\n"})
+    r = p.run("revalidate", "--ref", "r/types")
+    expect(r.returncode == 0 and f"LEGACY {TID} on r/types: " in r.stdout, "the shared type is added anyway", r)
+
+
+def test_revalidate_still_refuses_a_violation_the_ref_itself_writes(base):
+    p = Project(base, status="matched", source=MARK + '#include "keep.h"\nint f(void) { return 1; } /* MATCH */\n')
+    p.branch("r/asm", {"include/keep.h": "void g(void) { __asm nop }\n"})
+    r = p.run("revalidate", "--ref", "r/asm")
+    expect(r.returncode == 5 and f"REGRESSED {TID} on r/asm: guardrail" in r.stdout and "LEGACY" not in r.stdout,
+           "legacy debt covers what was there before, never what a repair adds", r)
+
+
+# ---------- the contract's pattern lists ----------
+
+def entry(pattern, reason="the user's own tool writes it"):
+    return {"pattern": pattern, "reason": reason}
+
+
+# Spellings a tool could leave behind. They are this suite's own: the tool holds no list of its own.
+LEFTOVERS = {"leftover_patterns": [entry(r"tmpvar_\d+", "invented local"), entry("word4", "invented type")]}
+COMMENT_BANS = {"comment_ban_patterns": [entry(r"(?i)\bacmetool\b", "names a tool")]}
+PLACEHOLDERS = {"placeholder_patterns": [entry(r"fn_[0-9A-F]{8}", "named after its address")]}
+
+
+def test_pattern_leftover_identifier_is_refused_with_its_line(base):
+    for d, line in each(base, ["int tmpvar_12 = 0;", "word4 total;", "void g(void) { p->tmpvar_3 = 1; }"]):
+        expect_guardrail(Project(d, source=CLEAN + line + "\n", config=LEFTOVERS), "line 3", "leftover", line)
+
+
+def test_pattern_leftover_in_a_comment_a_string_or_part_of_a_name_is_accepted(base):
+    source = CLEAN + ('/* tmpvar_1 word4 */\n// word4\nconst char *s = "tmpvar_1 word4";\n'
+                      "int my_tmpvar_1, word40;\n#include <word4.h>\n")
+    expect_match(Project(base, source=source, config=LEFTOVERS))
+
+
+def test_pattern_comment_ban_is_refused_with_its_line(base):
+    lines = ["// recovered with AcmeTool", "int a; /* acmetool said so */", "/*\n * from acmetool\n */"]
+    for d, line in each(base, lines):
+        quoted = "from acmetool" if "\n" in line else line
+        expect_guardrail(Project(d, source=CLEAN + line + "\n", config=COMMENT_BANS), "comment", "names a tool", quoted)
+
+
+def test_pattern_comment_ban_ignores_code_strings_and_the_marker(base):
+    bans = {"comment_ban_patterns": COMMENT_BANS["comment_ban_patterns"] + [entry("decomp|u0001", "a project word")]}
+    source = CLEAN + 'int acmetool = 1;\nconst char *s = "acmetool";\n'
+    expect_match(Project(base, source=source, config=bans))
+
+
+def test_pattern_rules_reach_an_included_project_header(base):
+    p = Project(base, source=MARK + '#include "old.h"\nint f(void) { return 1; } /* MATCH */\n',
+                headers={"old.h": "// acmetool\nextern int tmpvar_9;\n"}, config=dict(LEFTOVERS, **COMMENT_BANS))
+    expect_guardrail(p, "include/old.h: line 1", "include/old.h: line 2")
+
+
+def test_pattern_placeholder_name_is_debt_and_changes_no_result(base):
+    lines = ["int fn_00401000(void) { return fn_00402000(); }", "int renamed(void) { return 0; }",
+             '// fn_00403000\nconst char *s = "fn_00403000";']
+    _, out = expect_match(Project(base, source=CLEAN + "\n".join(lines) + "\n", config=PLACEHOLDERS))
+    expect(out["debt"] == [owed("placeholder-name", 3, lines[0])], f"one debt entry per line of code: {out}")
+
+
+def test_pattern_placeholder_name_is_counted_in_the_attempt_record(base):
+    p = Project(base, status="claimed", config=PLACEHOLDERS)
+    p.branch(f"w/{TID}", {SOURCE: CLEAN + "int fn_00401000(void);\n"})
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "debt blocks no match", r)
+    expect(p.lines("attempts.jsonl")[-1]["debt"] == {"placeholder-name": 1}, f"{p.lines('attempts.jsonl')}")
+
+
+def test_pattern_lists_absent_or_empty_switch_their_rules_off(base):
+    source = CLEAN + "int tmpvar_12; word4 w; // recovered with acmetool\nint fn_00401000(void);\n"
+    empty = {"leftover_patterns": [], "comment_ban_patterns": [], "placeholder_patterns": []}
+    for d, config in each(base, [{}, empty]):
+        _, out = expect_match(Project(d, source=source, config=config))
+        expect(out["debt"] == [], f"the tool has no entry of its own: {out}")
+
+
+def test_pattern_bad_entry_is_rejected_naming_the_list_and_the_entry(base):
+    cases = [("leftover_patterns", entry("tmp(")), ("comment_ban_patterns", {"pattern": "acme"}),
+             ("placeholder_patterns", {"pattern": "fn_.*", "reason": "  "}),
+             ("leftover_patterns", {"reason": "no pattern"}), ("comment_ban_patterns", "acme")]
+    for d, (key, bad) in each(base, cases):
+        r = Project(d, config={key: [entry("fine"), bad]}).run("check", TID)
+        expect(r.returncode == 1 and key in r.stderr and "entry 2" in r.stderr and json.dumps(bad) in r.stderr,
+               f"{key} {bad!r} should be rejected by name", r)
+    r = Project(sub(base, "shape"), config={"leftover_patterns": "tmp"}).run("check", TID)
+    expect(r.returncode == 1 and "leftover_patterns" in r.stderr and "list" in r.stderr, "not a list", r)
+
+
+def test_pattern_leftover_in_a_search_candidate_is_not_built(base):
+    p = search_project(base, config=LEFTOVERS)
+    r, out = search(p, in_function("PERM_GENERAL(int tmpvar_1;, int right_a;)"))
+    expect(out is not None and out["counts"]["guardrail"] == 1, "the leftover is refused as in check", r)
+
+
+def test_pattern_added_after_a_match_is_legacy_debt_at_revalidate(base):
+    line = "int tmpvar_12; // acmetool"
+    p = Project(base, status="integrated", source=CLEAN + line + "\n", config=dict(LEFTOVERS, **COMMENT_BANS))
+    r = p.run("revalidate")
+    expect(r.returncode == 0 and "REGRESSED" not in r.stdout, "a list added later is no regression", r)
+    expect(r.stdout.count(f"LEGACY {TID} on main: ") == 2 and line in r.stdout, "both rules, with the line", r)
+    expect(p.status() == "revalidated", "the match stands", r)
+
+
+def test_pattern_added_by_a_candidate_is_legacy_debt(base):
+    p = started_project(base, source=CLEAN + "int tmpvar_12;\n")
+    p.branch("c/lists", {"decomp.json": config_with(p, **LEFTOVERS)})
+    r = p.run("revalidate", "--candidate", "c/lists")
+    expect(r.returncode == 0 and f"LEGACY {TID} on c/lists: " in r.stdout, "turning a list on undoes nothing", r)
+    expect_nothing_recorded(p, r)
+
+
+def test_pattern_keys_are_listed_by_contract_keys_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "no value is printed for a list", r)
+    for key in ("leftover_patterns", "comment_ban_patterns", "placeholder_patterns"):
+        expect(f"optional key `{key}`" in r.stderr, f"{key} should be listed as optional", r)
+
+
 # ---------- target editions ----------
 
 def sub(base, name):
@@ -467,6 +777,113 @@ def sub(base, name):
     d = Path(base) / name
     d.mkdir()
     return d
+
+
+# ---- report: debt per kind, and DEBT.md ----
+
+DEBT_BODIES = {
+    "steering": "int a(void) { return 1; } /* MATCH */ " + FAKEMATCH_LINE,
+    "pointer-arithmetic": "int b(char *p) { return *(int *)((char *)p + 4); } /* MATCH */",
+    "placeholder-name": "int fn_00401000(void) { return 2; } /* MATCH */",
+    "legacy": "int c(void) { goto end; end: return 3; } /* MATCH */",
+    "clean": "int d(void) { return 4; } /* MATCH */",
+}
+DEBT_KINDS = ("steering", "pointer-arithmetic", "placeholder-name", "legacy")
+DEBT_CONFIG = dict(PLACEHOLDERS, fakematch="allowed", banned=[r"\bgoto\b"])
+
+
+def debt_project(base, bodies, statuses=(), **kw):
+    """A project whose one unit holds a function per body, each under its marker, at 0x401000, 0x401100 and on.
+    Every ticket is integrated unless `statuses` says otherwise, in order."""
+    ids = [tid_at(0x401000 + 0x100 * i) for i in range(len(bodies))]
+    source = "".join(f"// @decomp {i}\n{b}\n" for i, b in zip(ids, bodies))
+    kw["config"] = dict(DEBT_CONFIG, **kw.get("config", {}))
+    p = Project(base, source=source, status="integrated", **kw)
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    for i, tid in enumerate(ids):
+        st = statuses[i] if i < len(statuses) else "integrated"
+        p.write(f"tickets/{UNIT}/{tid}.md", ticket_text(tid, f"0x{0x401000 + 0x100 * i:08X}", SOURCE, st))
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "tickets")
+    return p, ids
+
+
+def debt_line(p):
+    return report_line(p.run("report"), "debt:").strip()
+
+
+def debt_list(p):
+    """DEBT.md as {kind: [ticket ids]}."""
+    out, kind = {}, None
+    p.run("report")
+    for line in (p.root / "DEBT.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            kind = line[3:].split()[0]
+            out[kind] = []
+        elif line.startswith("- "):
+            out[kind].append(line[2:])
+    return out
+
+
+def test_report_counts_the_matched_functions_carrying_each_kind_of_debt(base):
+    p, ids = debt_project(base, list(DEBT_BODIES.values()))
+    want = "steering 1, pointer-arithmetic 1, placeholder-name 1, legacy 1 (4 matched functions affected)"
+    expect(debt_line(p) == want, f"one function per kind: {debt_line(p)}")
+    expect(debt_list(p) == {"steering": [ids[0]], "pointer-arithmetic": [ids[1]], "placeholder-name": [ids[2]],
+                            "legacy": [ids[3]]}, f"DEBT.md names each ticket under its kind: {debt_list(p)}")
+
+
+def test_report_gives_a_debt_line_to_the_function_whose_marker_precedes_it(base):
+    two = DEBT_BODIES["steering"] + "\n" + DEBT_BODIES["pointer-arithmetic"].replace("int b", "int e")
+    p, ids = debt_project(base, [DEBT_BODIES["clean"], two, DEBT_BODIES["clean"]])
+    expect(debt_list(p)["steering"] == [ids[1]] and debt_list(p)["pointer-arithmetic"] == [ids[1]],
+           f"both belong to the second function: {debt_list(p)}")
+    expect(debt_line(p).endswith("(1 matched functions affected)"), f"counted once: {debt_line(p)}")
+
+
+def test_report_lists_a_function_under_every_kind_it_carries(base):
+    both = DEBT_BODIES["steering"] + "\n" + DEBT_BODIES["placeholder-name"]
+    p, ids = debt_project(base, [both])
+    got = debt_list(p)
+    expect(got["steering"] == got["placeholder-name"] == [ids[0]], f"under each kind: {got}")
+    expect(debt_line(p).endswith("(1 matched functions affected)"), f"one function: {debt_line(p)}")
+
+
+def test_report_has_a_zero_line_and_an_empty_list_for_a_project_without_debt(base):
+    p, _ = debt_project(base, [DEBT_BODIES["clean"]])
+    expect(debt_line(p) == "steering 0, pointer-arithmetic 0, placeholder-name 0, legacy 0 (0 matched functions affected)",
+           debt_line(p))
+    expect(debt_list(p) == {k: [] for k in DEBT_KINDS}, f"{debt_list(p)}")
+
+
+def test_report_drops_debt_once_the_integration_branch_no_longer_holds_it(base):
+    p, ids = debt_project(base, list(DEBT_BODIES.values()))
+    expect("steering 1" in debt_line(p), "owed first")
+    paid = (p.root / SOURCE).read_text(encoding="utf-8").replace(FAKEMATCH_LINE, "")
+    p.write(SOURCE, paid)
+    p.git("commit", "-q", "-am", "pay")
+    expect(debt_line(p).startswith("steering 0,") and ids[0] not in debt_list(p)["steering"],
+           f"paid debt is gone: {debt_line(p)}")
+
+
+def test_report_does_not_count_debt_in_an_unmatched_function(base):
+    p, ids = debt_project(base, [DEBT_BODIES["steering"], DEBT_BODIES["legacy"]], statuses=("open", "claimed"))
+    expect(debt_line(p).endswith("(0 matched functions affected)") and not any(debt_list(p).values()),
+           f"only matched functions count: {debt_line(p)}")
+
+
+def test_report_reads_the_integration_branch_and_not_the_checkout(base):
+    p, ids = debt_project(base, [DEBT_BODIES["steering"]])
+    p.branch("w/x", {SOURCE: CLEAN})
+    p.git("checkout", "-q", "w/x")
+    expect(debt_line(p).startswith("steering 1,"), "the integration branch's source is the one read")
+
+
+def test_report_percentage_matched_ignores_debt(base):
+    p, _ = debt_project(base, list(DEBT_BODIES.values()))
+    clean, _ = debt_project(sub(base, "c"), [DEBT_BODIES["clean"]] * 5)
+    got = [report_line(q.run("report"), "functions:") for q in (p, clean)]
+    expect(got[0] == got[1], f"debt changes no percentage: {got}")
 
 
 def test_doctor_reports_the_template_search_and_fakematch_rules(base):
@@ -1234,6 +1651,114 @@ def test_revalidate_stops_before_measuring_any_unit_when_a_later_units_compiler_
     expect(p.statuses() == {"integrated": 2}, "no status should change", r)
 
 
+# ---------- alternate flag sets ----------
+
+# The fake build adapter that honours an alternate's name. It logs each call as `compiler name`, and for
+# a name it knows it builds with that set and says so. A name listed in .decomp/ignores it ignores.
+ALT_BUILD_ADAPTER = '''import json, os, sys
+source, obj, compiler, name = sys.argv[1:]
+open(".decomp/builds.log", "a").write(f"{compiler} {name or '-'}\\n")
+if os.path.exists(".decomp/ignores") and name in open(".decomp/ignores").read().split():
+    name = ""
+sets = {e.get("name"): e for e in json.load(open("decomp.json")).get("alternates", []) if isinstance(e, dict)}
+open(obj, "w").write(open(source).read() + f"\\ncompiler={compiler}\\nalternate={name}\\n")
+if name:
+    print(json.dumps({"alternate": name, "flags": sets[name].get("flags")}))
+'''
+ALT_BUILD = '"{python}" "{tools}/fake_build.py" "{source}" "{obj}" "{compiler}" "{alternate}"'
+
+
+def flag_set(name, flags="-two", **more):
+    return dict({"name": name, "flags": flags, "evidence": "runner-up in the identification"}, **more)
+
+
+def alternates_project(base, alternates=None, config=None, **kw):
+    cfg = {"compiler": "compiler", "build": ALT_BUILD}
+    if alternates is not None:
+        cfg["alternates"] = alternates
+    return Project(base, config=dict(cfg, **(config or {})), files={"tools/fake_build.py": ALT_BUILD_ADAPTER}, **kw)
+
+
+def alt_builds(p):
+    log = p.root / ".decomp" / "builds.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_alternates_check_builds_the_known_function_once_under_each_name(base):
+    p = alternates_project(base, [flag_set("speed"), flag_set("size", "-small")])
+    r = p.run("alternates", TID)
+    expect(r.returncode == 0, "an adapter that honours both names should pass", r)
+    expect(alt_builds(p) == ["compiler speed", "compiler size"], f"one build under each name: {alt_builds(p)}", r)
+    expect(not (p.root / "ledger").exists(), "the pipeline check records nothing", r)
+
+
+def test_alternates_check_fails_naming_the_alternate_the_adapter_ignores(base):
+    p = alternates_project(base, [flag_set("speed"), flag_set("size", "-small")])
+    p.write(".decomp/ignores", "size\n")
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`size`" in r.stderr and "`speed`" not in r.stderr, "only `size` is ignored", r)
+    p = alternates_project(sub(base, "b"), [flag_set("speed")], config={"build": BUILD})
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`speed`" in r.stderr, "an adapter with no name argument ignores every name", r)
+
+
+def test_alternates_check_fails_when_the_adapter_builds_other_flags_than_the_contracts(base):
+    p = alternates_project(base, [flag_set("speed")])
+    p.write("tools/fake_build.py", ALT_BUILD_ADAPTER.replace('sets[name].get("flags")', '"-own"'))
+    r = p.run("alternates", TID)
+    expect(r.returncode == 1 and "`speed`" in r.stderr and "-own" in r.stderr, "the flags differ", r)
+
+
+def test_alternates_naming_another_compiler_build_with_it(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p = alternates_project(base, [other, flag_set("speed")], manifest=two_compilers(),
+                           installed=("compiler", "compiler2"))
+    r = p.run("alternates", TID)
+    expect(r.returncode == 0, "both alternates should build", r)
+    expect(alt_builds(p) == ["compiler2 next", "compiler speed"], f"wrong compilers: {alt_builds(p)}", r)
+
+
+def test_alternates_unprovisioned_compiler_stops_only_the_alternates_check(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p = alternates_project(base, [flag_set("speed"), other], manifest=two_compilers(), installed=("compiler",))
+    r = p.run("alternates", TID)
+    expect(r.returncode == ENV_EXIT and "compiler2" in r.stderr and not alt_builds(p), "exit 6, no build", r)
+    expect_match(p)
+    p = alternates_project(sub(base, "ghost"), [dict(other, compiler="ghost")])
+    r = p.run("alternates", TID)
+    expect(r.returncode == ENV_EXIT and "ghost" in r.stderr and "`next`" in r.stderr, "not in the manifest", r)
+
+
+def test_alternates_bad_entry_is_rejected_naming_the_entry(base):
+    bad = [{"flags": "-two", "evidence": "e"}, flag_set("speed", evidence=" "), {"name": "bare", "evidence": "e"},
+           flag_set("two words"), flag_set("fine"), "speed"]
+    for d, e in each(base, bad):
+        p = alternates_project(d, [flag_set("fine"), e])
+        r = p.run("check", TID)
+        expect(r.returncode == 1 and "`alternates` entry 2" in r.stderr and json.dumps(e) in r.stderr
+               and not alt_builds(p), f"{e!r} should be rejected by name", r)
+    r = alternates_project(sub(base, "shape"), "speed").run("check", TID)
+    expect(r.returncode == 1 and "`alternates`" in r.stderr and "list" in r.stderr, "not a list", r)
+
+
+def test_alternates_none_empty_or_absent_build_under_no_name(base):
+    for d, value in each(base, [None, "None", []]):
+        p = alternates_project(d, value)
+        r = p.run("alternates", TID)
+        expect(r.returncode == 0 and "no alternates" in r.stdout and not alt_builds(p), f"{value!r}: no build", r)
+        expect_match(p)
+        expect(alt_builds(p) == ["compiler -"], f"{value!r}: only the contract's build: {alt_builds(p)}")
+
+
+def test_alternates_are_listed_by_contract_keys_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "no value is printed for the list", r)
+    expect("optional key `alternates`" in r.stderr, "alternates should be listed as optional", r)
+
+
 def test_check_and_verify_stop_on_the_edition_after_a_cached_doctor(base):
     p = Project(base, manifest=editions_manifest(), target=STORE, status="claimed")
     p.branch(f"w/{TID}", {SOURCE: CLEAN + "/* w */\n"})
@@ -1364,6 +1889,931 @@ def test_disasm_stops_on_a_target_that_is_not_accepted(base):
     r = adapter_project(base, target=STORE).run("disasm", TID)
     expect(r.returncode == ENV_EXIT and "ENVIRONMENT: target" in r.stderr, "a wrong target should exit 6", r)
     expect("argv" not in r.stdout, "the adapter should not run", r)
+
+
+# ---- the reference adapter ----
+
+# The fake reference adapter reads a scratch function as made by fn_bytes: each marker byte below is followed
+# by a 4-byte little-endian address, which it zeroes before it hashes and lists as a reference of that kind.
+# Every other byte is plain code. It logs each call, so a case can count them. Where .decomp/texts.json names a
+# reference's target, the reference carries that text.
+REF_MARKS = {"call": 0xC1, "jump": 0xC2, "data": 0xC3}
+REFS_ADAPTER = (
+    "import hashlib, json, os, sys\n"
+    f"kinds = {{{', '.join(f'{v}: {k!r}' for k, v in REF_MARKS.items())}}}\n"
+    "code, found, i = bytearray(open(sys.argv[1], 'rb').read()), [], 0\n"
+    "while i < len(code):\n"
+    "    if code[i] in kinds:\n"
+    "        target = int.from_bytes(code[i + 1:i + 5], 'little')\n"
+    "        found.append({'offset': i + 1, 'kind': kinds[code[i]], 'target': f'0x{target:08X}'})\n"
+    "        code[i + 1:i + 5] = bytes(4)\n"
+    "        i += 4\n"
+    "    i += 1\n"
+    "texts = json.load(open('.decomp/texts.json')) if os.path.exists('.decomp/texts.json') else {}\n"
+    "found = [dict(f, text=texts[f['target']]) if f['target'] in texts else f for f in found]\n"
+    "open('.decomp/ref-calls.log', 'a').write(sys.argv[1] + ' ' + sys.argv[2] + chr(10))\n"
+    "print(json.dumps({'masked_sha256': hashlib.sha256(code).hexdigest(), 'masked_bytes': code.hex(),\n"
+    "                  'references': found}))\n")
+REFS_CMD = '"{python}" "{tools}/refs.py" "{expected}" "{address}"'
+
+
+def fn_bytes(*parts, size=37):
+    """A scratch function's bytes: plain bytes and (kind, address) references, padded to size."""
+    out = b"".join(p if isinstance(p, bytes) else bytes([REF_MARKS[p[0]]]) + p[1].to_bytes(4, "little") for p in parts)
+    assert len(out) <= size, "the scratch function is larger than its size"
+    return out + b"\x90" * (size - len(out))
+
+
+def refs_project(base, expected=None, config=None, **kw):
+    p = Project(base, files=dict({"tools/refs.py": REFS_ADAPTER}, **kw.pop("files", {})),
+                config=dict({"reference": REFS_CMD}, **(config or {})), **kw)
+    (p.root / "expected").mkdir(exist_ok=True)
+    (p.root / "expected" / "00401000.bin").write_bytes(
+        expected or fn_bytes(b"\x55", ("call", 0x00402000), ("data", 0x00403000)))
+    return p
+
+
+def ref_calls(p):
+    log = p.root / ".decomp" / "ref-calls.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_refs_passes_when_the_adapter_reports_the_known_reference(base):
+    p = refs_project(base)
+    r = p.run("refs", TID, "--expect", "2", "call", "0x402000")
+    expect(r.returncode == 0, "the known reference is reported, so the check should pass", r)
+    got = json.loads(r.stdout.splitlines()[-1])
+    expect(got["references"] == [{"offset": 2, "kind": "call", "target": "0x00402000"},
+                                 {"offset": 7, "kind": "data", "target": "0x00403000"}], f"wrong references: {got}", r)
+    expect(got["masked_sha256"] == sha(fn_bytes(b"\x55", ("call", 0), ("data", 0))), f"wrong masked hash: {got}", r)
+    expect(ref_calls(p) == [f"expected/00401000.bin {ADDRESS}"], f"one call with the file and address: {ref_calls(p)}", r)
+
+
+def test_refs_fails_when_the_known_reference_is_not_reported(base):
+    p = refs_project(base)
+    for wrong in (("3", "call", "0x00402000"), ("2", "jump", "0x00402000"), ("2", "call", "0x00402004")):
+        r = p.run("refs", TID, "--expect", *wrong)
+        expect(r.returncode == 1 and "reference adapter" in r.stderr, f"{wrong} is not a reported reference", r)
+
+
+def test_refs_finds_a_function_in_the_inventory_before_any_ticket_exists(base):
+    p = refs_project(base)
+    shutil.rmtree(p.root / "tickets")
+    p.write("inventory.json", json.dumps({"units": [], "functions": [
+        {"address": "0x401000", "size": 37, "unit": UNIT, "scope": "in"}]}))
+    for name in (TID, "00401000", ADDRESS):
+        r = p.run("refs", name, "--expect", "2", "call", "0x00402000")
+        expect(r.returncode == 0, f"the function should be found by {name}", r)
+    r = p.run("refs", "0x00409999")
+    expect(r.returncode == 1 and "0x00409999" in r.stderr, "an unknown function should be refused", r)
+
+
+def test_refs_names_the_adapter_when_its_output_has_the_wrong_shape(base):
+    good = {"offset": 2, "kind": "call", "target": "0x00402000"}
+    digest = sha(bytes(37))
+    short = lambda key: {k: v for k, v in good.items() if k != key}
+    faults = (
+        ("masked_sha256", {"references": [good]}),
+        ("masked_sha256", {"masked_sha256": "abc", "references": [good]}),
+        ("references", {"masked_sha256": digest}),
+        ("offset", {"masked_sha256": digest, "references": [short("offset")]}),
+        ("offset", {"masked_sha256": digest, "references": [dict(good, offset=37)]}),
+        ("offset", {"masked_sha256": digest, "references": [good, dict(good, offset=1)]}),
+        ("kind", {"masked_sha256": digest, "references": [short("kind")]}),
+        ("kind", {"masked_sha256": digest, "references": [dict(good, kind="branch")]}),
+        ("target", {"masked_sha256": digest, "references": [short("target")]}),
+        ("target", {"masked_sha256": digest, "references": [dict(good, target=4202496)]}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good]}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "zz" * 37}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "00" * 36}),
+        ("masked_bytes", {"masked_sha256": digest, "references": [good], "masked_bytes": "11" * 37}),
+        ("JSON object", [good]),
+    )
+    echo = '"{python}" -c "print(open(\'.decomp/refs.json\').read())"'
+    p = refs_project(base, config={"reference": echo})
+    for word, out in faults:
+        p.write(".decomp/refs.json", json.dumps(out))
+        r = p.run("refs", TID)
+        expect(r.returncode == 1 and "reference adapter" in r.stderr and word in r.stderr and not r.stdout.strip(),
+               f"{out} should be refused, naming the adapter and {word}", r)
+    p.write(".decomp/refs.json", "not json")
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr, "text that is not JSON should be refused", r)
+    p.write(".decomp/refs.json", json.dumps({"masked_sha256": digest, "masked_bytes": "00" * 37, "references": []}))
+    r = p.run("refs", TID)
+    expect(r.returncode == 0, "a function with no reference is a good answer", r)
+
+
+def test_refs_names_the_adapter_when_it_fails(base):
+    p = refs_project(base, config={"reference": '"{python}" -c "raise SystemExit(3)"'})
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr and "exit 3" in r.stderr, "a failed adapter", r)
+
+
+def test_refs_stops_on_a_target_that_is_not_accepted(base):
+    p = refs_project(base, target=STORE)
+    r = p.run("refs", TID)
+    expect(r.returncode == ENV_EXIT and not ref_calls(p), "a wrong target should exit 6 and run no adapter", r)
+
+
+def test_refs_passes_a_project_with_no_reference_adapter(base):
+    p = Project(base)
+    r = p.run("refs", TID)
+    expect(r.returncode == 0 and "no reference adapter" in r.stdout, "an absent key is not a failure", r)
+    r = p.run("refs", TID, "--expect", "2", "call", "0x00402000")
+    expect(r.returncode == 1 and "`reference`" in r.stderr, "a known reference cannot be proven without it", r)
+
+
+def test_contract_keys_lists_the_reference_adapter_as_optional(base):
+    p = Project(base)
+    p.write("DECOMP.md", "# contract\n- Fakematch rule: forbidden\n- Template search: allowed\n")
+    r = p.run("contract-keys")
+    expect(r.returncode == 0 and json.loads(r.stdout) == {"template_search": True, "fakematch": "forbidden"},
+           "the printed keys are the ones the contract's lines give", r)
+    expect("optional key `reference`" in r.stderr, "the reference adapter should be listed as optional", r)
+
+
+# ---- twins ----
+
+def twins_project(base, functions, reference=True, config=None, **kw):
+    """A project whose inventory and expected/ hold `functions`: address to its bytes, or to a dict with
+    `bytes` and any inventory or ticket field to change (`scope`, `size`, `status`, `unit`, `tier`)."""
+    p = refs_project(base, config=dict(config or {}, **({} if reference else {"reference": ""})), **kw)
+    set_functions(p, functions)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "inventory")
+    return p
+
+
+def set_functions(p, functions):
+    listed_functions = []
+    for address, f in functions.items():
+        f = f if isinstance(f, dict) else {"bytes": f}
+        size, scope, unit = f.get("size", 37), f.get("scope", "in"), f.get("unit", UNIT)
+        listed_functions.append({"address": f"0x{address:08X}", "size": size, "unit": unit, "scope": scope})
+        (p.root / "expected" / f"{address:08X}.bin").write_bytes(f["bytes"])
+        if scope == "in":
+            add_ticket(p, unit, f"{address:08X}", f.get("tier", "SMALL"), size, f"0x{address:08X}",
+                       f.get("status", "open"))
+    p.write("inventory.json", json.dumps({"units": [], "functions": listed_functions}))
+
+
+def tid_at(address):
+    return f"{UNIT}-{address:08X}"
+
+
+def group_line(size, matched, *addresses):
+    return f"{size}B {len(addresses)} members {matched} matched: {' '.join(map(tid_at, addresses))}"
+
+
+def caller(target, data=0x00500000):
+    return fn_bytes(b"\x55", ("call", target), ("data", data))
+
+
+def getter(data):
+    return fn_bytes(b"\x56", ("data", data))
+
+
+# Two callers apart from their addresses, three getters (one matched), and one function like no other.
+TWIN_SET = {0x401000: caller(0x402000), 0x401100: caller(0x402100, 0x500004),
+         0x401200: getter(0x500008), 0x401300: {"bytes": getter(0x50000C), "status": "integrated"},
+         0x401400: getter(0x500010), 0x401500: fn_bytes(b"\x57")}
+
+
+def test_twins_lists_the_groups_largest_first_with_size_members_and_matched(base):
+    p = twins_project(base, TWIN_SET)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [
+        group_line(37, 1, 0x401200, 0x401300, 0x401400), group_line(37, 0, 0x401000, 0x401100)],
+        "two groups, the larger first, and no line for the function alone", r)
+    expect("reference adapter" not in r.all, "the adapter is present, so nothing is said of its absence", r)
+
+
+def test_twins_of_a_ticket_lists_its_group_only(base):
+    p = twins_project(base, TWIN_SET)
+    r = p.run("twins", tid_at(0x401100))
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401100)], "its group only", r)
+    r = p.run("twins", tid_at(0x401500))
+    expect(r.returncode == 0 and r.stdout.strip() == f"{tid_at(0x401500)} has no twins", "alone in its group", r)
+    r = p.run("twins", tid_at(0x409999))
+    expect(r.returncode == 1 and tid_at(0x409999) in r.stderr, "an unknown id is refused", r)
+
+
+def test_twins_keeps_apart_functions_whose_references_or_size_differ(base):
+    def answer(kind, offset=2, size=37):
+        return json.dumps({"masked_sha256": sha(bytes(size)), "masked_bytes": "00" * size, "references": [
+            {"offset": offset, "kind": kind, "target": "0x00402000"}]}).encode()
+
+    echo = "import sys\nprint(open(sys.argv[1]).read())\n"
+    p = twins_project(base, {0x401000: answer("call"), 0x401100: answer("jump"), 0x401200: answer("call", 3),
+                             0x401300: {"bytes": answer("call", size=41), "size": 41}, 0x401400: answer("call")})
+    p.write("tools/refs.py", echo)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401400)],
+           "one masked hash, but another kind, offset or size is another group", r)
+
+
+def test_twins_puts_no_out_of_scope_function_in_a_group(base):
+    p = twins_project(base, {0x401000: getter(0x500000), 0x401100: {"bytes": getter(0x500004), "scope": "library"},
+                             0x401200: getter(0x500008)})
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [group_line(37, 0, 0x401000, 0x401200)], "in scope only", r)
+    expect(len(ref_calls(p)) == 2, f"the adapter runs on the in-scope functions: {ref_calls(p)}", r)
+    r = p.run("twins", tid_at(0x401100))
+    expect(r.returncode == 1 and tid_at(0x401100) in r.stderr, "an out-of-scope function has no group", r)
+
+
+def test_twins_without_the_adapter_are_the_byte_identical_functions(base):
+    p = twins_project(base, {0x401000: caller(0x402000), 0x401100: caller(0x402000), 0x401200: caller(0x402100),
+                             0x401300: getter(0x500000), 0x401400: getter(0x500000),
+                             0x401500: {"bytes": getter(0x500000), "size": 41}}, reference=False)
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout.splitlines() == [
+        group_line(37, 0, 0x401000, 0x401100), group_line(37, 0, 0x401300, 0x401400)], "equal size and bytes only", r)
+    expect(r.all.count("no reference adapter") == 1, "the absence is stated once", r)
+    r = p.run("twins")
+    expect(r.all.count("no reference adapter") == 1 and not ref_calls(p), "stated once again, from the index", r)
+
+
+def test_twins_runs_the_adapter_again_only_when_the_inventory_or_command_changes(base):
+    p = twins_project(base, TWIN_SET)
+    first = p.run("twins")
+    expect(first.returncode == 0 and len(ref_calls(p)) == 6, f"one call per function: {ref_calls(p)}", first)
+    r = p.run("twins")
+    expect(r.stdout == first.stdout and len(ref_calls(p)) == 6, f"the index answers: {ref_calls(p)}", r)
+    expect(p.git("status", "--porcelain") == "", "no project file is changed", r)
+    set_functions(p, TWIN_SET | {0x401600: getter(0x500014)})
+    r = p.run("twins", tid_at(0x401600))
+    expect(r.stdout.splitlines() == [group_line(37, 1, 0x401200, 0x401300, 0x401400, 0x401600)], "rebuilt", r)
+    expect(len(ref_calls(p)) == 13, f"a changed inventory runs the adapter again: {len(ref_calls(p))}", r)
+    config = json.loads((p.root / "decomp.json").read_text())
+    p.write("decomp.json", json.dumps(dict(config, reference=REFS_CMD + " v2")))
+    r = p.run("twins")
+    expect(r.returncode == 0 and len(ref_calls(p)) == 20, f"a changed command runs it again: {len(ref_calls(p))}", r)
+    p.write("decomp.json", json.dumps(dict(config, reference="")))
+    r = p.run("twins")
+    expect(r.returncode == 0 and r.stdout == "no twins\n" and len(ref_calls(p)) == 20,
+           "with the adapter gone, its index is not read", r)
+
+
+def test_twins_stops_on_a_target_that_is_not_accepted(base):
+    p = twins_project(base, TWIN_SET, target=STORE)
+    r = p.run("twins")
+    expect(r.returncode == ENV_EXIT and not ref_calls(p), "a wrong target should exit 6 and run no adapter", r)
+
+
+# ---- port ----
+
+# The fake build logs each call outside the tree and copies the source into the object. The fake diff reads the
+# ticket's function in it, from its marker to the next one, and resolves each name the symbol map holds, in order.
+# It matches when those addresses are the function's own and then each reference of the expected bytes, as fn_bytes
+# wrote them. Each address that is not costs 4 bytes.
+PORT_BUILD_PY = """import sys
+open(sys.argv[3], "a").write("built" + chr(10))
+open(sys.argv[2], "w").write(open(sys.argv[1]).read())
+"""
+PORT_DIFF_PY = """import json, re, sys
+obj, expected, tid, address, symbols, report = sys.argv[1:7]
+text = open(obj).read()
+body = text[re.search(r"@decomp " + re.escape(tid) + r"(?![\\w.-])", text).end():]
+body = re.sub(r'/[*].*?[*]/|"[^"]*"', "", body.split("@decomp ")[0], flags=re.S)
+names = json.load(open(symbols))
+got = [int(names[w], 16) for w in re.findall(r"[A-Za-z_]\\w*", body) if w in names]
+code, want, i = open(expected, "rb").read(), [int(address, 16)], 0
+while i < len(code):
+    if code[i] in (0xC1, 0xC2, 0xC3):
+        want.append(int.from_bytes(code[i + 1:i + 5], "little"))
+        i += 4
+    i += 1
+wrong = sum(a != b for a, b in zip(got, want)) + abs(len(got) - len(want))
+open(report, "w").write(f"{got} {want}" + chr(10))
+print(json.dumps({"match": wrong == 0, "differ_bytes": 4 * wrong}))
+"""
+# One function like no other, and three getters: the one at 0x401300 is integrated, with its source in the unit.
+PORT_SET = {0x401000: fn_bytes(b"\x57"), 0x401200: getter(0x500008),
+            0x401300: {"bytes": getter(0x50000C), "status": "integrated"}, 0x401400: getter(0x500010)}
+PORT_NAMES = {"get_a": "0x00401200", "g_a": "0x00500008", "get_c": "0x00401300", "g_c": "0x0050000C",
+              "get_d": "0x00401400", "g_d": "0x00500010"}
+DONOR, OPEN_TWIN, LATER_TWIN = tid_at(0x401300), tid_at(0x401200), tid_at(0x401400)
+DONOR_SOURCE = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c; }}\n"
+# A donor whose port differs: it reads `extra`, a name the map holds and no twin's bytes refer to.
+EXTRA_SOURCE = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c + extra; }}\n"
+EXTRA_NAMES = dict(PORT_NAMES, extra="0x00402000")
+
+
+def port_project(base, functions=None, source=DONOR_SOURCE, names=None, reference=True, config=None):
+    """A project of twins whose build adapter logs each call. Returns (project, a function giving the number of builds)."""
+    log = Path(base) / "builds.log"
+    cfg = {"build": PY + f' "{{tools}}/port_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}"',
+           "diff": PY + ' "{tools}/port_diff.py" "{obj}" "{expected}" "{id}" "{address}" "{symbols}" "{report}"'}
+    if not reference:
+        cfg["reference"] = ""
+    p = refs_project(base, config=dict(cfg, **(config or {})), source=source,
+                     files={"tools/port_build.py": PORT_BUILD_PY, "tools/port_diff.py": PORT_DIFF_PY,
+                            "symbols.json": json.dumps(PORT_NAMES if names is None else names)})
+    set_functions(p, PORT_SET if functions is None else functions)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "inventory")
+    return p, lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def port(p, tid=OPEN_TWIN):
+    """Run `port` and return (process, its parsed JSON line or None)."""
+    r = p.run("port", tid)
+    try:
+        return r, json.loads(r.stdout.splitlines()[0])
+    except (ValueError, IndexError):
+        return r, None
+
+
+def ticket_notes(p, tid=OPEN_TWIN):
+    text = (p.root / "tickets" / UNIT / f"{tid}.md").read_text()
+    return [line for line in text.split("## Notes", 1)[1].splitlines() if line.strip()]
+
+
+def ticket_status(p, tid=OPEN_TWIN):
+    text = (p.root / "tickets" / UNIT / f"{tid}.md").read_text()
+    return next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("status:"))
+
+
+def branches(p):
+    return p.git("branch", "--format=%(refname:short)").split()
+
+
+def test_port_whose_renaming_matches_writes_the_source_on_the_writer_branch(base):
+    p, builds = port_project(base)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and (out["twin"], out["result"], out["differ_bytes"]) ==
+           (DONOR, "bytes-match", 0), "the port should print the twin used and a byte match", r)
+    expect(builds() == 1, f"a port costs one build: {builds()}", r)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written == f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n" + DONOR_SOURCE,
+           f"the renamed source stands under its marker, in address order: {written!r}", r)
+    expect(p.git("diff", "--name-only", f"main...w/{OPEN_TWIN}").split() == [SOURCE], "the branch changes one file", r)
+    expect(ticket_status(p) == "open" and not ticket_notes(p), "a port is an attempt: the ticket is as it was", r)
+    expect(p.git("status", "--porcelain", "--", "src").strip() == "", "the checkout's source is left alone", r)
+    p.run("claim", OPEN_TWIN, "--by", "port")
+    r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "the port passes the clean rebuild", r)
+    r, out = port(p, LATER_TWIN)
+    written = p.git("show", f"w/{LATER_TWIN}:{SOURCE}")
+    expect(out["result"] == "bytes-match" and written == DONOR_SOURCE +
+           f"// @decomp {LATER_TWIN}\nint get_d(void) {{ return g_d; }}\n", f"a later address goes after: {written!r}", r)
+
+
+def claim_and_port(p):
+    """What the coordinator runs for a ticket that awaits a port: claim it, then port it."""
+    r = p.run("claim", OPEN_TWIN, "--by", "twin-port")
+    expect(r.returncode == 0, "the ticket is claimed", r)
+    return port(p)
+
+
+def test_port_match_verified_as_twin_port_is_recorded_with_that_model(base):
+    p, builds = port_project(base)
+    claim_and_port(p)
+    r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+    expect(r.returncode == 0 and ticket_status(p) == "bytes-match" and builds() == 2,
+           f"verify rebuilds the ported source itself: {builds()} builds", r)
+    got = [(a["ticket"], a["model"], a["result"]) for a in p.lines("attempts.jsonl")]
+    expect(got == [(OPEN_TWIN, "twin-port", "bytes-match")], f"the attempt names the model: {got}", r)
+    expect(not p.lines("matches.jsonl"), "it is no match before the audit", r)
+    r = p.run("audit", OPEN_TWIN, "pass", "--auditor", "other")
+    got = [(m["ticket"], m["model"]) for m in p.lines("matches.jsonl")]
+    expect(r.returncode == 0 and got == [(OPEN_TWIN, "twin-port")], f"the audited match is credited: {got}", r)
+    p.git("merge", "-q", "--no-edit", f"w/{OPEN_TWIN}")
+    r = p.run("integrate", OPEN_TWIN)
+    expect(r.returncode == 0 and ticket_status(p) == "integrated", "it integrates as a writer's does", r)
+
+
+def test_port_source_that_fails_verify_is_not_recorded_as_a_match(base):
+    asm = f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ __asm nop; return g_a; }}\n"
+    for d, (want, path, text) in each(base, [
+            ("differ", "symbols.json", json.dumps(dict(PORT_NAMES, g_a="0x00500400"))),  # the clean rebuild
+            ("guardrail", SOURCE, asm)]):  # the scan
+        p, _ = port_project(d)
+        r, out = claim_and_port(p)
+        expect(out is not None and out["result"] == "bytes-match", "the port matches before the change", r)
+        if path == SOURCE:  # the ported branch holds a refused source
+            p.git("checkout", "-q", f"w/{OPEN_TWIN}")
+        (p.root / path).write_text(text, newline="\n")
+        p.git("commit", "-q", "-m", "change", "--", path)
+        p.git("checkout", "-q", "main")
+        r = p.run("verify", OPEN_TWIN, "--model", "twin-port")
+        got = [(a["model"], a["result"]) for a in p.lines("attempts.jsonl")]
+        expect(r.returncode == 4 and got == [("twin-port", want)], f"verify should end in {want}: {got}", r)
+        expect(ticket_status(p) == "claimed" and not p.lines("matches.jsonl"), f"{want} is no match", r)
+        r = p.run("audit", OPEN_TWIN, "pass", "--auditor", "other")
+        expect(r.returncode == 1 and not p.lines("matches.jsonl"), f"and no audit can make {want} one", r)
+
+
+def test_port_gap_released_is_blocked_reference_with_the_gap_note(base):
+    p, builds = port_project(base, names={k: v for k, v in PORT_NAMES.items() if k != "g_a"})
+    r, out = claim_and_port(p)
+    expect(out is not None and out["result"] == "gap" and builds() == 0, "the port should find a gap", r)
+    r = p.run("release", OPEN_TWIN, "--to", "blocked-reference")
+    note = ticket_notes(p)
+    expect(r.returncode == 0 and ticket_status(p) == "blocked-reference", "the release blocks the ticket", r)
+    expect(len(note) == 1 and "gap:" in note[0] and "0x00500008" in note[0], f"the port's note stays: {note}", r)
+    expect(p.run("port").stdout.split() == [LATER_TWIN, DONOR], "a blocked ticket awaits no port", r)
+
+
+def test_port_that_differs_released_goes_to_a_writer(base):
+    p, _ = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r, out = claim_and_port(p)
+    expect(out is not None and out["result"] == "differ", "the port should differ", r)
+    r = p.run("release", OPEN_TWIN)
+    expect(r.returncode == 0 and ticket_status(p) == "open" and len(ticket_notes(p)) == 1, "open, with its note", r)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [OPEN_TWIN], "next gives it to a writer", r)
+
+
+def test_port_replaces_a_name_as_a_whole_identifier_only(base):
+    source = (f"/* @decomp {DONOR} */\n/* steer: g_c is read once */\n"
+              'int get_c(void) { int g_c_long = 0x0g_c; char *s = "g_c"; return g_c + g_c_long * my_g_c; }\n')
+    p, _ = port_project(base, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "bytes-match", "the port should match", r)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}").split(f"/* @decomp {DONOR}")[0]
+    expect(written == (f"/* @decomp {OPEN_TWIN} */\n/* steer: g_c is read once */\n"
+                       'int get_a(void) { int g_c_long = 0x0g_c; char *s = "g_c"; return g_a + g_c_long * my_g_c; }\n'),
+           f"longer identifiers, literals and the donor's comments are left alone: {written!r}", r)
+
+
+def test_port_replaces_what_stands_under_the_tickets_marker(base):
+    p, _ = port_project(base, source=f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return 0; }}\n" + DONOR_SOURCE)
+    r, out = port(p)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written == f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n" + DONOR_SOURCE,
+           f"the text under the marker is the port, and the marker stands once: {written!r}", r)
+
+
+def test_port_reads_a_name_the_object_file_decorates(base):
+    names = {"_get_a": "0x00401200", "?g_a@@3HA": "0x00500008", "_get_c": "0x00401300", "?g_c@@3HA": "0x0050000C",
+             "u0002:g_c": "0x00500008", "get_a": "0x00401200", "g_a": "0x00500008"}  # the last two for the fake diff
+    p, _ = port_project(base, names=names)
+    r, out = port(p)
+    written = p.git("show", f"w/{OPEN_TWIN}:{SOURCE}")
+    expect(written.startswith(f"// @decomp {OPEN_TWIN}\nint get_a(void) {{ return g_a; }}\n"),
+           f"the source spelling is what the two names differ in: {written!r}", r)
+
+
+def test_port_missing_a_name_in_the_symbol_map_prints_the_addresses_and_builds_nothing(base):
+    names = {k: v for k, v in PORT_NAMES.items() if k not in ("get_a", "g_a")}
+    p, builds = port_project(base, names=names)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and out["twin"] == DONOR and out["result"] == "gap"
+           and out["differ_bytes"] is None and out["missing"] == ["0x00401200", "0x00500008"],
+           "the port should print the addresses the symbol map lacks", r)
+    expect(builds() == 0 and f"w/{OPEN_TWIN}" not in branches(p), "a gap builds nothing and writes nothing", r)
+    expect(len(ticket_notes(p)) == 1 and "0x00500008" in ticket_notes(p)[0], f"the gap is noted: {ticket_notes(p)}", r)
+    expect(not p.lines("ports.jsonl"), "a gap is no try: the port runs again once the map holds the names", r)
+    port(p)
+    expect(len(ticket_notes(p)) == 1, f"the same gap is noted once: {ticket_notes(p)}", r)
+    p.write("symbols.json", json.dumps(PORT_NAMES))
+    p.git("commit", "-q", "-am", "repair")
+    r, out = port(p)
+    expect(out["result"] == "bytes-match" and builds() == 1, "with the names in the map, the port runs", r)
+
+
+def test_port_needs_no_name_for_a_target_both_twins_share(base):
+    functions = {0x401200: caller(0x402000, 0x500008), 0x401300: {"bytes": caller(0x402000, 0x50000C), "status": "integrated"}}
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ return unnamed() + g_c; }}\n"
+    p, builds = port_project(base, functions=functions, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] != "gap" and builds() == 1,
+           "0x00402000 has no name, and needs none: both twins call it", r)
+
+
+def test_port_where_one_donor_name_would_become_two_is_refused_and_builds_nothing(base):
+    functions = {0x401200: fn_bytes(b"\x56", ("data", 0x500008), ("data", 0x500010)),
+                 0x401300: {"bytes": fn_bytes(b"\x56", ("data", 0x50000C), ("data", 0x50000C)), "status": "integrated"}}
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ return g_c + g_c; }}\n"
+    p, builds = port_project(base, functions=functions, source=source)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and out["twin"] == DONOR and out["result"] == "name-conflict",
+           "one donor name for two recipient names is refused", r)
+    expect(builds() == 0 and f"w/{OPEN_TWIN}" not in branches(p), "the refusal builds nothing and writes nothing", r)
+    note = ticket_notes(p)
+    expect(len(note) == 1 and all(w in note[0] for w in (DONOR, "g_c", "g_a", "g_d")), f"the conflict is noted: {note}", r)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "already tried" in r.stderr and builds() == 0, "the same donor is not tried again", r)
+
+
+def test_port_that_differs_leaves_a_note_and_the_ticket_open(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r, out = port(p)
+    expect(r.returncode == 0 and out is not None and (out["twin"], out["result"], out["differ_bytes"]) ==
+           (DONOR, "differ", 4), "the port should print the twin used and the bytes differing", r)
+    expect(Path(out["report"]).is_file(), f"the diff report is kept for the writer: {out}", r)
+    note = ticket_notes(p)
+    expect(len(note) == 1 and all(w in note[0] for w in (DONOR, "differ", "4B")),
+           f"the note holds the twin's id, the result and the bytes differing: {note}", r)
+    expect(ticket_status(p) == "open" and f"w/{OPEN_TWIN}" not in branches(p), "the ticket stays open, with no branch", r)
+    tried = p.lines("ports.jsonl")
+    expect(len(tried) == 1 and (tried[0]["ticket"], tried[0]["twin"], tried[0]["result"], tried[0]["differ_bytes"]) ==
+           (OPEN_TWIN, DONOR, "differ", 4), f"the try is recorded: {tried}", r)
+    expect(p.temp_left() == [], f"no temp worktree is left: {p.temp_left()}", r)
+
+
+def test_port_is_tried_once_per_ticket_and_donor_source(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    expect(p.run("port").stdout.split() == [OPEN_TWIN, DONOR, LATER_TWIN, DONOR], "both open twins await a port")
+    port(p)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "already tried" in r.stderr and DONOR in r.stderr, "the second port is refused", r)
+    expect(builds() == 1 and len(ticket_notes(p)) == 1 and len(p.lines("ports.jsonl")) == 1,
+           "the refusal builds, notes and records nothing", r)
+    expect(p.run("port").stdout.split() == [LATER_TWIN, DONOR], "the tried ticket no longer awaits a port")
+    p.write(SOURCE, EXTRA_SOURCE.replace("return g_c", "return (g_c)"))
+    p.git("commit", "-q", "-am", "the donor is matched another way")
+    expect(p.run("port").stdout.split() == [OPEN_TWIN, DONOR, LATER_TWIN, DONOR], "a new donor source is a new pair")
+    r, out = port(p)
+    expect(out is not None and out["result"] == "differ" and builds() == 2, "so it is tried once more", r)
+
+
+def test_port_is_refused_without_an_audited_and_integrated_twin(base):
+    for status in ("open", "claimed", "bytes-match", "matched", "regressed"):
+        functions = PORT_SET | {0x401300: {"bytes": getter(0x50000C), "status": status}}
+        p, builds = port_project(sub(base, status), functions=functions)
+        r = p.run("port", OPEN_TWIN)
+        expect(r.returncode == 1 and "integrated" in r.stderr and not r.stdout.strip() and builds() == 0,
+               f"a twin that is {status} is no donor", r)
+        expect(p.run("port").stdout.strip() == "", f"no ticket awaits a port from a twin that is {status}")
+    p, builds = port_project(sub(base, "itself"))
+    r = p.run("port", TID)
+    expect(r.returncode == 1 and "no twins" in r.stderr, "a function like no other has no donor", r)
+    r = p.run("port", DONOR)
+    expect(r.returncode == 1 and "port needs" in r.stderr and builds() == 0, "a matched ticket is not ported", r)
+
+
+def test_port_without_the_reference_adapter_changes_only_the_functions_own_name(base):
+    functions = {0x401300: {"bytes": getter(0x500000), "status": "integrated"}, 0x401400: getter(0x500000),
+                 0x401200: getter(0x500008)}
+    names = {"get_c": "0x00401300", "get_d": "0x00401400", "g_c": "0x00500000"}
+    p, builds = port_project(base, functions=functions, names=names, reference=False)
+    r, out = port(p, LATER_TWIN)
+    expect(out is not None and (out["twin"], out["result"]) == (DONOR, "bytes-match"), "a byte-identical twin is ported", r)
+    written = p.git("show", f"w/{LATER_TWIN}:{SOURCE}")
+    expect(written == DONOR_SOURCE + f"// @decomp {LATER_TWIN}\nint get_d(void) {{ return g_c; }}\n",
+           f"only the function's own name changes: {written!r}", r)
+    expect(r.stderr.count("no reference adapter") == 1 and not ref_calls(p), "the absence is stated once", r)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and "no twins" in r.stderr, "other bytes are no twin without the adapter", r)
+
+
+def test_port_that_trips_the_guardrail_scan_ends_in_guardrail(base):
+    source = f"// @decomp {DONOR}\nint get_c(void) {{ __asm nop; return g_c; }}\n"
+    p, builds = port_project(base, source=source)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "guardrail" and "assembly" in r.stdout and builds() == 0,
+           "the scan refuses a ported source as it refuses a writer's", r)
+    expect(f"w/{OPEN_TWIN}" not in branches(p) and len(ticket_notes(p)) == 1 and "guardrail" in ticket_notes(p)[0],
+           f"it is a failed port: {ticket_notes(p)}", r)
+
+
+def test_port_refuses_a_writer_branch_that_exists_and_a_wrong_machine(base):
+    p, builds = port_project(sub(base, "branch"))
+    p.git("branch", f"w/{OPEN_TWIN}")
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == 1 and f"w/{OPEN_TWIN}" in r.stderr and builds() == 0, "a writer's branch is never overwritten", r)
+    p, builds = port_project(sub(base, "machine"))
+    expect(p.run("twins").returncode == 0, "the index is built on the accepted target")
+    p.target.write_bytes(STORE)
+    r = p.run("port", OPEN_TWIN)
+    expect(r.returncode == ENV_EXIT and builds() == 0 and not p.lines("ports.jsonl"), "a wrong target builds nothing", r)
+
+
+# ---- next with twins ----
+
+def spread(*members):
+    """Functions for set_functions, each in a unit of its own, so that next may list every one of them.
+    A member is (address, size, the parts fn_bytes takes), then any fields to change.
+    The one at 0x401000 keeps the project's first unit."""
+    return {address: dict({"bytes": fn_bytes(*parts, size=size), "size": size,
+                           "unit": UNIT if address == 0x401000 else f"u{address >> 8:04x}"}, **dict(*fields))
+            for address, size, parts, *fields in members}
+
+
+def getting(data):
+    return b"V", ("data", data)
+
+
+def calling(target):
+    return b"U", ("call", target)
+
+
+def next_keys(p):
+    r = p.run("next", "--n", "20")
+    expect(r.returncode == 0, "next should list", r)
+    return r, [tid.split("-")[1] for tid in listed(r)]
+
+
+def test_next_lists_more_open_twins_before_a_smaller_ticket_with_fewer(base):
+    alike, done = (b"X",), {"status": "integrated"}
+    p = twins_project(base, spread(
+        (0x401000, 10, (b"W",)),
+        (0x401100, 20, getting(0x500000)), (0x401200, 20, getting(0x500004)),
+        (0x401300, 30, calling(0x402000)), (0x401400, 30, calling(0x402100)), (0x401500, 30, calling(0x402200)),
+        # a large group whose other members are matched, with no source in the unit to port from
+        (0x401600, 41, alike), (0x401700, 41, alike, done), (0x401800, 41, alike, done), (0x401900, 41, alike, done)))
+    r, got = next_keys(p)
+    expect(got == ["00401300", "00401400", "00401500", "00401100", "00401200", "00401000", "00401600"],
+           f"two open twins, then one, then none by size: {got}", r)
+
+
+def test_next_keeps_size_then_address_among_equal_open_twins(base):
+    p = twins_project(base, spread(
+        (0x401000, 30, getting(0x500000)), (0x401100, 30, getting(0x500004)),
+        (0x401200, 20, calling(0x402000)), (0x401300, 20, calling(0x402100))))
+    r, got = next_keys(p)
+    expect(got == ["00401200", "00401300", "00401000", "00401100"], f"size, then address: {got}", r)
+
+
+def test_next_lists_a_smaller_tier_first_whatever_the_twin_counts(base):
+    p = twins_project(base, spread(
+        (0x401000, 20, getting(0x500000)), (0x401100, 20, getting(0x500004)), (0x401200, 20, getting(0x500008)),
+        (0x401300, 4, (b"W",), {"tier": "TINY"})))
+    r, got = next_keys(p)
+    expect(got == ["00401300", "00401000", "00401100", "00401200"], f"TINY first: {got}", r)
+
+
+def test_next_holds_a_ticket_with_an_untried_matched_twin_until_its_port_fails(base):
+    p, builds = port_project(base, source=EXTRA_SOURCE, names=EXTRA_NAMES)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [tid_at(0x401000)], "both open twins await a port", r)
+    r = p.run("next", "--first", OPEN_TWIN, "--reason", "user asked")
+    expect(r.returncode == 1 and DONOR in r.stderr and "port" in r.stderr and not events(p),
+           "--first offers no writer a ticket a port may settle", r)
+    expect(builds() == 0, f"next builds nothing: {builds()}", r)
+    r, out = port(p)
+    expect(out is not None and out["result"] == "differ", "the port should differ", r)
+    r = p.run("next", "--n", "5")
+    expect(r.returncode == 0 and listed(r) == [OPEN_TWIN], "once its port failed, a writer gets it", r)
+
+
+# ---- similar over masked bytes ----
+
+def similar_project(base, mine, solved, reference=True):
+    """A twins project where `mine` is the project's own ticket and each of `solved` (address to bytes,
+    or to a dict as in set_functions) is a matched function. Returns (project, `similar`'s process)."""
+    functions = {0x401000: mine}
+    for address, f in solved.items():
+        functions[address] = dict(f if isinstance(f, dict) else {"bytes": f}, status="integrated")
+    p = twins_project(base, functions, reference=reference)
+    p.write("ledger/matches.jsonl", matches_ledger(*map(tid_at, solved)))
+    return p, p.run("similar", TID)
+
+
+def similar_rows(r):
+    """`similar`'s lines as (closeness, id, marked as a twin)."""
+    return [(float(w[0]), w[1], w[-1] == "twin") for w in map(str.split, r.stdout.splitlines())]
+
+
+def four_references(codes, targets):
+    """Five stretches of plain code with a reference after each of the first four."""
+    parts = [codes[0]]
+    for kind, target, code in zip(("call", "data", "call", "data"), targets, codes[1:]):
+        parts += [(kind, target), code]
+    return fn_bytes(*parts)
+
+
+CODES = [b"\x01\x02", b"\x03\x04", b"\x05\x06", b"\x07\x08", b"\x09\x0a"]
+RECODED = [b"\x0b\x0c", b"\x03\x04", b"\x05\x06", b"\x0d\x0e", b"\x09\x0a"]
+TARGETS = [0x11121314, 0x21222324, 0x31323334, 0x41424344]
+OTHER_TARGETS = [0x51525354, 0x61626364, 0x71727374, 0x7A7B7C7D]
+
+
+def test_similar_compares_the_bytes_with_the_address_operands_masked(base):
+    mine = four_references(CODES, TARGETS)
+    solved = {0x401100: four_references(RECODED, TARGETS), 0x401200: four_references(CODES, OTHER_TARGETS)}
+    _, r = similar_project(base, mine, solved)
+    got = {tid: score for score, tid, _ in similar_rows(r)}
+    expect(r.returncode == 0 and got[tid_at(0x401200)] == 1.0 > got[tid_at(0x401100)],
+           f"the same code at other addresses is closer than other code at the same addresses: {got}", r)
+    expect("reference adapter" not in r.all, "the adapter is present", r)
+    _, r = similar_project(sub(base, "raw"), mine, solved, reference=False)
+    got = {tid: score for score, tid, _ in similar_rows(r)}
+    expect(got[tid_at(0x401100)] > got[tid_at(0x401200)], f"without the adapter the raw bytes decide: {got}", r)
+    expect(r.stderr.count("no reference adapter") == 1, "the absence is stated once", r)
+
+
+def test_similar_lists_a_solved_twin_first_and_marks_it(base):
+    # The function at 0x401100 has the same masked bytes and another size, so it is as close and no twin.
+    p, r = similar_project(base, getter(0x500000), {0x401100: {"bytes": fn_bytes(b"V", ("data", 0x500004), size=41), "size": 41},
+                                                    0x401200: getter(0x500008)})
+    want = [(1.0, tid_at(0x401200), True), (1.0, tid_at(0x401100), False)]
+    expect(r.returncode == 0 and similar_rows(r) == want, f"the twin leads: {r.stdout}", r)
+    r = p.run("similar", TID)
+    expect(r.returncode == 0 and len(ref_calls(p)) == 3, f"the index answers a second call: {ref_calls(p)}", r)
+    _, r = similar_project(sub(base, "raw"), getter(0x500000),
+                           {0x401100: {"bytes": getter(0x500000), "size": 41}, 0x401200: getter(0x500000)},
+                           reference=False)
+    expect(similar_rows(r) == want, f"without the adapter the byte-identical function of equal size is the twin: {r.stdout}", r)
+
+
+# ---- dossier ----
+
+# The project's own function: a call, a data read of a string and a jump, with the symbol map naming all three.
+MINE = fn_bytes(b"\x55", ("call", 0x00402000), ("data", 0x00403000), ("jump", 0x00404000))
+NAMED = {"_helper": "0x402000", "u0001:greeting": "0x00403000", "_exit": "0x00404000"}
+
+
+def dossier_project(base, mine=MINE, named=NAMED, others=None, **kw):
+    p = twins_project(base, {0x401000: mine} | (others or {}), **kw)
+    p.write("symbols.json", json.dumps(named))
+    p.git("add", "-A")
+    p.git("commit", "-q", "--allow-empty", "-m", "symbols")
+    return p
+
+
+def dossier(p, tid=TID):
+    r = p.run("dossier", tid)
+    expect(r.returncode == 0 and len(r.stdout.splitlines()) == 1, "the dossier is one line of JSON", r)
+    return json.loads(r.stdout)
+
+
+def gaps(p, tid=TID):
+    r = p.run("dossier", tid, "--gaps")
+    expect(r.returncode == 0, "--gaps should exit 0", r)
+    return r.stdout.splitlines()
+
+
+def test_dossier_prints_every_field_for_a_ticket_whose_references_resolve(base):
+    p = dossier_project(base)
+    got = dossier(p)
+    expect(list(got) == ["id", "unit", "address", "size", "tier", "status", "compiler", "unresolved", "references",
+                         "strings", "twins", "similar", "last_check", "search_open", "search_reason", "notes"],
+           f"every field, in this order: {list(got)}")
+    expect([got[k] for k in ("id", "unit", "address", "size", "tier", "status", "compiler")]
+           == [TID, UNIT, ADDRESS, 37, "SMALL", "open", None], f"the ticket's own fields: {got}")
+    expect(got["unresolved"] == 0 and got["references"] == [
+        {"offset": 2, "kind": "call", "target": "0x00402000", "name": "_helper"},
+        {"offset": 7, "kind": "data", "target": "0x00403000", "name": "u0001:greeting"},
+        {"offset": 12, "kind": "jump", "target": "0x00404000", "name": "_exit"}], f"in instruction order: {got}")
+    expect(got["strings"] == [] and got["twins"] == [] and got["similar"] == [] and got["last_check"] is None
+           and got["notes"] == {"count": 0, "latest": None}, f"a fresh ticket: {got}")
+
+
+def test_dossier_names_the_units_compiler(base):
+    p = dossier_project(base, config={"compiler": "compiler", "unit_compilers": {UNIT: "other"}})
+    got = dossier(p)
+    expect(got["compiler"] == "other", f"the unit's own compiler: {got}")
+
+
+def test_dossier_counts_a_reference_the_symbol_map_does_not_name_and_gaps_lists_it(base):
+    # A name private to another unit does not name an address for this one.
+    p = dossier_project(base, named={"_helper": "0x00402000", "u0002:greeting": "0x00403000"})
+    got = dossier(p)
+    expect(got["unresolved"] == 2 and [r["name"] for r in got["references"]] == ["_helper", None, None],
+           f"two references have no name: {got}")
+    expect(gaps(p) == ["0x00403000 7 data", "0x00404000 12 jump"], f"target, offset and kind: {gaps(p)}")
+
+
+# A symbol map that leaves MINE's data read and jump unnamed.
+GAPPED = {"_helper": "0x00402000"}
+
+
+def block_at_dispatch(p):
+    """What `decomp-run` runs for a picked ticket whose gap list is not empty."""
+    r = p.run("claim", TID, "--by", "gap-list")
+    expect(r.returncode == 0, "the claim is taken", r)
+    return p.run("release", TID, "--to", "blocked-reference", "--gap-list")
+
+
+def blocked_at_dispatch(p):
+    """The count on the `gaps:` line of `report`."""
+    r = p.run("report")
+    got = re.fullmatch(r"\s*(\d+) blocked at dispatch by the gap list", report_line(r, "gaps:"))
+    expect(got is not None, "report should count the tickets blocked at dispatch", r)
+    return int(got[1])
+
+
+def test_gap_list_release_blocks_the_ticket_notes_the_gap_lines_and_records_why(base):
+    p = dossier_project(base, named=GAPPED)
+    r = block_at_dispatch(p)
+    expect(r.returncode == 0 and ticket_status(p, TID) == "blocked-reference", "the ticket is blocked", r)
+    note = ticket_notes(p, TID)
+    expect(len(note) == 1 and note[0].endswith(" gap: 0x00403000 7 data; 0x00404000 12 jump"),
+           f"the note is the gap lines: {note}", r)
+    got = [(e["event"], e["ticket"]) for e in p.lines("events.jsonl")]
+    expect(got == [("blocked-at-dispatch", TID)], f"the cause is recorded: {got}", r)
+    expect(not p.lock_file(f"unit-{UNIT}").exists(), "the unit is free again", r)
+
+
+def test_gap_list_release_is_refused_when_there_is_no_gap_list(base):
+    for d, kw in each(base, [{}, {"reference": False, "named": GAPPED}]):
+        p = dossier_project(d, **kw)
+        r = block_at_dispatch(p)
+        expect(r.returncode == 1 and "no unresolved reference" in r.stderr, "there is nothing to block on", r)
+        expect(ticket_status(p, TID) == "claimed" and not p.lines("events.jsonl"), "nothing changes", r)
+
+
+def test_gap_list_release_needs_the_blocked_reference_target(base):
+    p = dossier_project(base, named=GAPPED)
+    p.run("claim", TID, "--by", "gap-list")
+    r = p.run("release", TID, "--gap-list")
+    expect(r.returncode == 1 and "--to blocked-reference" in r.stderr, "the flag names its target", r)
+    expect(ticket_status(p, TID) == "claimed", "nothing changes", r)
+
+
+def test_report_counts_a_block_at_dispatch_and_not_a_writer_s_gap(base):
+    other = tid_at(0x401100)
+    p = dossier_project(base, named=GAPPED, others={0x401100: MINE})
+    expect(blocked_at_dispatch(p) == 0, "none yet")
+    p.run("claim", other, "--by", "w1")
+    r = p.run("release", other, "--to", "blocked-reference")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a writer's gap is not counted", r)
+    r = block_at_dispatch(p)
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 1, "the block at dispatch is counted", r)
+
+
+def test_report_count_of_blocks_at_dispatch_falls_when_the_ticket_is_reopened(base):
+    p = dossier_project(base, named=GAPPED)
+    block_at_dispatch(p)
+    r = p.run("release", TID, "--to", "open")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a reopened ticket is not counted", r)
+    p.run("claim", TID, "--by", "w1")
+    r = p.run("release", TID, "--to", "blocked-reference")
+    expect(r.returncode == 0 and blocked_at_dispatch(p) == 0, "a writer's gap on it later is not counted", r)
+
+
+def test_dossier_gaps_prints_nothing_when_every_reference_resolves(base):
+    r = dossier_project(base).run("dossier", TID, "--gaps")
+    expect(r.returncode == 0 and r.all == "", "no unresolved reference, so no output", r)
+
+
+def test_dossier_shows_the_text_of_a_data_reference_trimmed(base):
+    p = dossier_project(base)
+    p.write(".decomp/texts.json", json.dumps({"0x00403000": "  hello, %s\n", "0x00402000": "no data reference"}))
+    got = dossier(p)
+    expect(got["strings"] == [{"offset": 7, "target": "0x00403000", "text": "hello, %s"}], f"wrong strings: {got}")
+    expect(all(set(r) == {"offset", "kind", "target", "name"} for r in got["references"]),
+           f"the text is in strings only: {got}")
+
+
+def test_refs_refuses_a_text_that_is_not_a_string(base):
+    p = refs_project(base)
+    p.write(".decomp/texts.json", json.dumps({"0x00403000": 5}))
+    r = p.run("refs", TID)
+    expect(r.returncode == 1 and "reference adapter" in r.stderr and "`text`" in r.stderr, "a number is no text", r)
+
+
+def test_dossier_lists_the_twin_group_and_the_functions_similar_gives(base):
+    p = dossier_project(base, others={0x401100: caller(0x402000),
+                                      0x401200: {"bytes": MINE, "status": "integrated"},
+                                      0x401300: {"bytes": MINE, "status": "claimed"}})
+    p.write("ledger/matches.jsonl", matches_ledger(tid_at(0x401200)))
+    got = dossier(p)
+    expect(got["twins"] == [{"id": TID, "status": "open"}, {"id": tid_at(0x401200), "status": "integrated"},
+                            {"id": tid_at(0x401300), "status": "claimed"}], f"the group with statuses: {got}")
+    r = p.run("similar", TID)
+    expect(got["similar"] == [{"closeness": 1.0, "id": tid_at(0x401200), "size": 37, "source": SOURCE, "twin": True}]
+           and r.stdout == f"1.00 {tid_at(0x401200)} 37B {SOURCE} twin\n", f"what similar gives: {got}", r)
+
+
+def test_dossier_holds_the_last_check_the_search_gate_and_the_notes(base):
+    p = dossier_project(base)
+    got = dossier(p)
+    expect(got["last_check"] is None and got["search_open"] is False and "no check" in got["search_reason"],
+           f"before any check: {got}")
+    p.write(SOURCE, MARK + "int f(void) { return 2; }\n")
+    r, out = p.check()
+    expect(out is not None and out["result"] == "differ", "the check should differ", r)
+    r = p.run("check", TID, "--force", "--category", "register-allocation")
+    out = json.loads(r.stdout.splitlines()[0])
+    for text in ("first try", "second  try"):
+        expect(p.run("note", TID, text).returncode == 0, "note should pass")
+    got = dossier(p)
+    expect(got["last_check"] == {"result": "differ", "category": "register-allocation", "differ_bytes": 3,
+                                 "report": out["report"]}, f"the latest check: {got}", r)
+    expect(out["search_open"] is True and got["search_open"] == out["search_open"]
+           and got["search_reason"] == out["search_reason"], f"the gate as check prints it: {got}", r)
+    expect(got["notes"]["count"] == 2 and got["notes"]["latest"].endswith(" second try"), f"the notes: {got}")
+
+
+def test_dossier_without_the_adapter_prints_the_rest(base):
+    p = dossier_project(base, reference=False, others={0x401100: MINE})
+    got = dossier(p)
+    expect(got["references"] == got["strings"] == got["unresolved"] == "unavailable", f"no adapter: {got}")
+    expect(len(got) == 16 and [m["id"] for m in got["twins"]] == [TID, tid_at(0x401100)] and got["id"] == TID
+           and got["notes"] == {"count": 0, "latest": None}, f"every other field is printed: {got}")
+    r = p.run("dossier", TID, "--gaps")
+    expect(r.returncode == 0 and not r.stdout and "no reference adapter" in r.stderr,
+           "the gaps are unknown, which stderr says", r)
+
+
+def test_dossier_builds_nothing_and_changes_no_project_file(base):
+    build = PY + ' -c "open(\'.decomp/built\', \'w\')"'
+    p = dossier_project(base, config={"build": build},
+                        others={0x401100: {"bytes": MINE, "status": "integrated"}})
+    p.write("ledger/matches.jsonl", matches_ledger(tid_at(0x401100)))
+    before = p.git("status", "--porcelain", "-uall")
+    for args in ((), ("--gaps",)):
+        r = p.run("dossier", TID, *args)
+        expect(r.returncode == 0, "dossier should run", r)
+    expect(not (p.root / ".decomp" / "built").exists(), "no build adapter call", r)
+    expect(p.git("status", "--porcelain", "-uall") == before, "no project file is changed", r)
+    expect(len(ref_calls(p)) == 2, f"one reference call per function, then the index: {ref_calls(p)}", r)
 
 
 # ---- locks ----
@@ -1529,6 +2979,91 @@ def test_report_states_finished_when_every_ticket_is_revalidated(base):
 def test_report_does_not_state_finished_for_integrated_tickets(base):
     p = started_project(base, status="revalidated", files=second_ticket(status="integrated"))
     expect(state_of(p) == "more", "integrated, not revalidated, is not finished", p.run("report"))
+
+
+def twins_counted(p):
+    """The counts on the `twins:` line of `report`: (groups, open with a matched twin, matched by port)."""
+    r = p.run("report")
+    got = re.fullmatch(r"\s*(\d+) groups, (\d+) open with a matched twin, (\d+) matched by port",
+                       report_line(r, "twins:"))
+    expect(r.returncode == 0 and got is not None, "report should count the twins", r)
+    return tuple(map(int, got.groups()))
+
+
+def test_report_counts_twin_groups_and_the_open_functions_with_a_matched_twin(base):
+    p = twins_project(base, TWIN_SET)
+    expect(twins_counted(p) == (2, 2, 0), f"two groups, two getters beside the matched one: {twins_counted(p)}")
+    expect(len(ref_calls(p)) == 6, f"the index is built once: {ref_calls(p)}")
+    set_functions(p, TWIN_SET | {0x401200: {"bytes": getter(0x500008), "status": "matched"}})
+    expect(twins_counted(p) == (2, 1, 0), f"one fewer once it is matched: {twins_counted(p)}")
+
+
+def test_report_counts_zero_twins_where_no_function_has_one(base):
+    p = twins_project(base, {0x401000: fn_bytes(b"\x57"), 0x401100: fn_bytes(b"\x58")})
+    expect(twins_counted(p) == (0, 0, 0), f"no groups: {twins_counted(p)}")
+
+
+def match(p, tid, model):
+    """Claim a ticket, port its twin's source as its writer branch, then verify it under `model` and audit it."""
+    p.run("claim", tid, "--by", model)
+    port(p, tid)
+    r = p.run("verify", tid, "--model", model)
+    expect(r.returncode == 0, "the clean rebuild matches", r)
+
+
+def audit_and_integrate(p, tid):
+    r = p.run("audit", tid, "pass", "--auditor", "other")
+    expect(r.returncode == 0, "the audit passes", r)
+    p.git("merge", "-q", "--no-edit", f"w/{tid}")
+    r = p.run("integrate", tid)
+    expect(r.returncode == 0, "it integrates", r)
+
+
+def test_report_counts_a_match_by_port_and_not_a_writer_s(base):
+    p, _ = port_project(base)
+    expect(twins_counted(p) == (1, 2, 0), f"the donor's match is not a port: {twins_counted(p)}")
+    match(p, OPEN_TWIN, "twin-port")
+    expect(twins_counted(p) == (1, 2, 0), f"no match before the audit: {twins_counted(p)}")
+    audit_and_integrate(p, OPEN_TWIN)
+    expect(twins_counted(p) == (1, 1, 1), f"the port's match is counted: {twins_counted(p)}")
+    match(p, LATER_TWIN, "sonnet")
+    audit_and_integrate(p, LATER_TWIN)
+    expect(twins_counted(p) == (1, 0, 1), f"a writer's match is not: {twins_counted(p)}")
+
+
+def test_report_does_not_count_a_port_the_audit_refused_and_a_writer_then_matched(base):
+    p, _ = port_project(base)
+    match(p, OPEN_TWIN, "twin-port")
+    r = p.run("audit", OPEN_TWIN, "fail", "--auditor", "other")
+    expect(r.returncode == 0, "the audit refuses it", r)
+    r = p.run("release", OPEN_TWIN)
+    p.run("claim", OPEN_TWIN, "--by", "sonnet")
+    r = p.run("verify", OPEN_TWIN, "--model", "sonnet")
+    expect(r.returncode == 0, "the writer's branch matches", r)
+    audit_and_integrate(p, OPEN_TWIN)
+    expect(twins_counted(p) == (1, 1, 0), f"the match is the writer's: {twins_counted(p)}")
+
+
+def test_report_without_the_adapter_counts_the_byte_identical_twins(base):
+    p = twins_project(base, {0x401000: getter(0x500000), 0x401100: {"bytes": getter(0x500000), "status": "integrated"},
+                             0x401200: caller(0x402000), 0x401300: caller(0x402100)}, reference=False)
+    expect(twins_counted(p) == (1, 1, 0), f"equal bytes only: {twins_counted(p)}")
+    r = p.run("report")
+    expect(r.all.count("no reference adapter") == 1 and not ref_calls(p), "the absence is stated once", r)
+
+
+def test_report_prints_the_rest_when_the_twins_cannot_be_counted(base):
+    for d, (why, kw, drop) in each(base, [
+            ("exit 3", {"config": {"reference": '"{python}" -c "raise SystemExit(3)"'}}, False),
+            ("ENVIRONMENT: target", {"target": STORE}, False),
+            ("expected bytes", {}, True)]):
+        p = twins_project(d, TWIN_SET, **kw)
+        if drop:
+            (p.root / "expected" / "00401000.bin").unlink()
+        r = p.run("report")
+        expect(r.returncode == 0 and why in r.stderr, f"report should say why: {why}", r)
+        expect("twins:" not in r.stdout, "no count is better than a wrong one", r)
+        expect(report_line(r, "state:").split() == ["more"] and "tried:" in r.stdout, "the rest is printed", r)
 
 
 # ---- whole-binary link ----
@@ -2960,7 +4495,7 @@ def test_a_repeat_round_changes_no_record_of_the_adapter_notices(base):
 
 GATE_OPENS = ("register-allocation", "statement-order", "expression-shape")
 GATE_CLOSES = ("reference-gap", "data-layout", "calling-convention", "optimization", "unit-order", "build-fail")
-ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256"}
+ATTEMPT_FIELDS = {"id", "ticket", "unix", "model", "tier", "result", "category", "differ_bytes", "evidence", "source_sha256", "debt"}
 
 
 def trail(p):
@@ -2968,9 +4503,12 @@ def trail(p):
     return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
 
+ATTEMPT = itertools.count(1)  # numbers each source check_with writes, so no check repeats an earlier one's inputs
+
+
 def check_with(p, wrong, *args):
     """Run `check` on a unit the search fake scores at 2 * wrong differing bytes. Returns its parsed JSON line."""
-    p.write(SOURCE, MARK + "int f(void) { " + "int WRONG; " * wrong + "return 1; }\n")
+    p.write(SOURCE, MARK + "int f(void) { " + "int WRONG; " * wrong + f"return 1; }} /* {next(ATTEMPT)} */\n")
     r = p.run("check", TID, *args)
     expect(r.returncode == 0, "check should run", r)
     return json.loads(r.stdout.splitlines()[0])
@@ -3001,6 +4539,184 @@ def test_check_refuses_a_category_outside_the_mismatch_list(base):
     expect(r.returncode == 1 and "unknown category bogus" in r.stderr and "register-allocation" in r.stderr,
            "check should refuse the category and list the real ones", r)
     expect(trail(p) == [], "a refused check leaves no trail record")
+
+
+# ---------- check on unchanged inputs ----------
+
+# Logs each build outside the tree, then fails on SYNTAX_ERROR or copies the source into the object.
+LOGGED_BUILD_PY = """import sys
+open(sys.argv[3], "a").write("built" + chr(10))
+text = open(sys.argv[1]).read()
+if "SYNTAX_ERROR" in text:
+    sys.exit("error C2143: syntax error")
+open(sys.argv[2], "w").write(text)
+"""
+
+
+def logged_project(base, **kw):
+    """A project whose build adapter logs each call. Returns (project, a function giving the number of builds)."""
+    log = Path(base) / "builds.log"
+    kw["config"] = dict({"build": PY + f' "{{tools}}/logged_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}"',
+                         "diff": SEARCH_CONFIG["diff"]}, **kw.get("config", {}))
+    kw["files"] = dict(SEARCH_FILES, **{"tools/logged_build.py": LOGGED_BUILD_PY})
+    kw.setdefault("source", STUCK)
+    return Project(base, **kw), lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def checked(p, *args):
+    """Run `check`, expect it to pass, and return its parsed JSON line."""
+    r = p.run("check", TID, *args)
+    expect(r.returncode == 0, "check should run", r)
+    return json.loads(r.stdout.splitlines()[0])
+
+
+def test_check_unchanged_builds_nothing_and_replays_the_result(base):
+    for name, source, result, differ in (("differs", STUCK, "differ", 2), ("matches", CLEAN, "bytes-match", 0)):
+        p, builds = logged_project(sub(base, name), source=source)
+        first = checked(p)
+        expect("unchanged" not in first, f"a check that built is not marked unchanged: {first}")
+        records, built = trail(p), builds()
+        again = checked(p)
+        expect(builds() == built == 1, f"{name}: the repeat makes no build adapter call: {builds()}")
+        expect(trail(p) == records, f"{name}: the repeat adds no trail record: {trail(p)}")
+        expect(again["unchanged"] is True and (again["result"], again["differ_bytes"]) == (result, differ),
+               f"{name}: the repeat prints the earlier result: {again}")
+        expect(again["report"] == first["report"] and Path(again["report"]).is_file(),
+               f"{name}: the repeat names the same report: {again}")
+        expect("make a change or stop" in again["note"], f"{name}: the writer is told what to do: {again}")
+
+
+def test_check_unchanged_carries_the_template_search_fields(base):
+    p, builds = logged_project(base)
+    first = checked(p, "--category", "register-allocation")
+    again = checked(p)
+    expect(again["unchanged"] is True and again["search_open"] is True
+           and again["search_reason"] == first["search_reason"], f"the gate is reported as usual: {again}")
+    ticket = p.root / "tickets" / UNIT / f"{TID}.md"
+    ticket.write_text(ticket.read_text().replace("tier: SMALL", "tier: TINY"))
+    again = checked(p)
+    expect(again["unchanged"] is True and again["search_open"] is False and "TINY" in again["search_reason"],
+           f"the gate is computed now, not copied: {again}")
+
+
+def test_check_builds_after_the_source_a_nested_header_or_the_symbol_map_changes(base):
+    source = MARK + '#include "outer.h"\nint f(void) { int WRONG_now; return 1; }\n'
+    p, builds = logged_project(base, source=source, headers={"outer.h": '#include "inner.h"\n', "inner.h": "/* 1 */\n"})
+    checked(p)
+    for what, rel, text in (("the source", SOURCE, source + "/* 2 */\n"),
+                            ("a header included through another", "include/inner.h", "/* 2 */\n"),
+                            ("the symbol map", "symbols.json", '{"g": "0x00402000"}\n')):
+        built, records = builds(), trail(p)
+        p.write(rel, text)
+        out = checked(p)
+        expect(builds() == built + 1 and "unchanged" not in out, f"a change to {what} builds: {out}")
+        expect(len(trail(p)) == len(records) + 1 and trail(p)[-1]["fingerprint"] != records[-1]["fingerprint"],
+               f"a change to {what} is a new record with a new fingerprint: {trail(p)}")
+
+
+def test_check_builds_after_the_contract_an_adapter_or_a_tool_changes(base):
+    p, builds = logged_project(base)
+    checked(p)
+    contract = json.loads((p.root / "decomp.json").read_text())
+    for what, rel, text in (("a rule of the contract", "decomp.json", json.dumps(dict(contract, pragma_allow=["once"]))),
+                            ("an adapter script", "tools/logged_build.py", LOGGED_BUILD_PY + "# 2\n"),
+                            ("a tool's file", ".decomp/toolchain/compiler/cc.py", FAKE_TOOL + "# 2\n")):
+        built = builds()
+        p.write(rel, text)
+        out = checked(p)
+        expect(builds() == built + 1 and "unchanged" not in out, f"a change to {what} builds: {out}")
+
+
+def test_check_force_builds_when_nothing_changed(base):
+    p, builds = logged_project(base)
+    checked(p)
+    out = checked(p, "--force")
+    expect(builds() == 2 and "unchanged" not in out and len(trail(p)) == 2, f"--force builds and records: {out}")
+
+
+def test_check_builds_when_the_diff_report_is_not_that_check_s(base):
+    p, builds = logged_project(base)
+    report = Path(checked(p)["report"])
+    report.unlink()
+    out = checked(p)
+    expect(builds() == 2 and "unchanged" not in out and report.is_file(), f"a missing report builds: {out}")
+    report.write_bytes(b"")  # what a check that was killed during its build leaves behind
+    out = checked(p)
+    expect(builds() == 3 and "unchanged" not in out, f"a report that is not that check's builds: {out}")
+
+
+def test_check_builds_when_the_latest_record_has_no_fingerprint(base):
+    p, builds = logged_project(base)
+    checked(p)
+    old = {k: v for k, v in trail(p)[0].items() if k not in ("fingerprint", "report_sha256")}
+    p.write(".decomp/trail.jsonl", json.dumps(old) + "\n")
+    out = checked(p)
+    expect(builds() == 2 and "unchanged" not in out and len(trail(p)) == 2, f"an older tool's record builds: {out}")
+
+
+# A source the guardrail scan refuses and one the build adapter fails on, with the builds each check of it makes.
+FAILURES = (("guardrail", MARK + "__asm { nop }\n", 0), ("build-fail", MARK + "SYNTAX_ERROR\n", 1))
+
+
+def test_check_unchanged_replays_a_guardrail_or_build_failure(base):
+    for result, source, per_check in FAILURES:
+        p, builds = logged_project(sub(base, result), source=source)
+        first = p.run("check", TID)
+        records = trail(p)
+        again = p.run("check", TID)
+        expect(builds() == per_check, f"{result}: the repeat makes no build adapter call: {builds()}")
+        expect(trail(p) == records and len(records) == 1, f"{result}: the repeat adds no trail record: {trail(p)}")
+        expect(again.returncode == first.returncode, f"{result}: the exit status is the earlier one", again)
+        out = json.loads(again.stdout.splitlines()[0])
+        expect(out["unchanged"] is True and out["result"] == result, f"{result}: the earlier result: {out}")
+        message = first.stdout.splitlines()[1:]
+        expect(message and again.stdout.splitlines()[1:] == message, f"{result}: the stored message is printed again", again)
+
+
+def test_check_force_builds_after_a_guardrail_or_build_failure(base):
+    for result, source, per_check in FAILURES:
+        p, builds = logged_project(sub(base, result), source=source)
+        checked(p)
+        out = checked(p, "--force")
+        expect(out["result"] == result and "unchanged" not in out and len(trail(p)) == 2,
+               f"{result}: --force judges again and records: {out}")
+        expect(builds() == 2 * per_check, f"{result}: --force reaches the build adapter again: {builds()}")
+
+
+def test_check_unchanged_says_a_different_category_was_not_updated(base):
+    p, builds = logged_project(base)
+    checked(p, "--category", "signedness")
+    for args in ((), ("--category", "signedness")):
+        again = checked(p, *args)
+        expect("category" not in again["note"], f"no other category was passed: {again}")
+    again = checked(p, "--category", "register-allocation")
+    expect(again["unchanged"] is True and builds() == 1, f"the category is not an input: {again}")
+    expect("category was not updated" in again["note"] and "signedness" in again["note"],
+           f"the writer is told the category stays: {again}")
+    expect([e["category"] for e in trail(p)] == ["signedness"], f"the trail keeps the earlier category: {trail(p)}")
+
+
+def test_check_unchanged_repeats_leave_the_gate_closed_where_real_attempts_open_it(base):
+    p, builds = logged_project(sub(base, "repeats"))
+    checked(p)
+    for _ in range(3):
+        out = checked(p)
+        expect(out["unchanged"] is True and out["search_open"] is False, f"a repeat is no attempt: {out}")
+    p, builds = logged_project(sub(base, "attempts"))
+    for n in range(3):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+    expect(out["search_open"] is True and builds() == 3, f"three real attempts with no fall open it: {out}")
+
+
+def test_verify_rebuilds_whatever_the_check_trail_holds(base):
+    p, builds = logged_project(base, source=CLEAN)
+    p.branch(f"w/{TID}", {SOURCE: CLEAN + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0, "claim should pass", r)
+    checked(p)
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and builds() == 2, f"verify builds in its clean tree: {builds()}", r)
 
 
 def test_gate_opens_on_a_latest_category_that_small_variations_fix(base):
@@ -3063,6 +4779,529 @@ def test_gate_is_reported_closed_when_the_contract_disallows_template_search(bas
     p = search_project(base, gate=None, config={"template_search": False})
     out = check_with(p, 1, "--category", "register-allocation")
     expect(out["search_open"] is False and "contract" in out["search_reason"], f"check should say why: {out}")
+
+
+# ---------- flag claims ----------
+
+# The fakes of a check that tries the alternates. The build logs each call outside the tree, as the alternate's
+# name or `-` for the contract's own build, and writes the name into the object. The diff scores 2 bytes per
+# WRONG, and none when the source says it matches under the set the object was built with: `FLAGS <name>`.
+CLAIM_BUILD_PY = """import sys
+source, obj, log = sys.argv[1:4]
+name = sys.argv[4] if len(sys.argv) > 4 else ""
+open(log, "a").write((name or "-") + chr(10))
+text = open(source).read()
+if "SYNTAX_ERROR" in text:
+    sys.exit("error C2143: syntax error")
+open(obj, "w").write(text + chr(10) + "alternate=" + name + chr(10))
+"""
+CLAIM_DIFF_PY = """import json, sys
+text = open(sys.argv[1]).read()
+name = text.rsplit("alternate=", 1)[1].strip()
+n = 0 if name and "FLAGS " + name in text else text.count("WRONG")
+open(sys.argv[2], "w").write("built under " + (name or "the contract's flags") + chr(10))
+print(json.dumps({"match": n == 0, "differ_bytes": 2 * n}))
+"""
+FLAGGED = MARK + "int f(void) { int WRONG_now; return 1; } /* FLAGS speed */\n"  # 2 bytes off, equal under `speed`
+CLAIM_FIELDS = ("alternates_tried", "alternates_skipped", "flag_claim")
+
+
+def claim_project(base, alternates=("speed", "size"), source=FLAGGED, config=None, diff_py=None, **kw):
+    """A project whose fakes honour an alternate's name. `alternates` are names, or the value of the contract's
+    key (None leaves the key out). Returns (project, a function giving the builds so far, by alternate)."""
+    log = Path(base) / "alternate-builds.log"
+    cfg = {"build": PY + f' "{{tools}}/claim_build.py" "{{source}}" "{{obj}}" "{log.as_posix()}" "{{alternate}}"',
+           "diff": PY + ' "{tools}/claim_diff.py" "{obj}" "{report}"'}
+    if isinstance(alternates, tuple):
+        alternates = [flag_set(name, "-" + name) for name in alternates]
+    if alternates is not None:
+        cfg["alternates"] = alternates
+    p = Project(base, config=dict(cfg, **(config or {})), source=source,
+                files={"tools/claim_build.py": CLAIM_BUILD_PY, "tools/claim_diff.py": diff_py or CLAIM_DIFF_PY}, **kw)
+    return p, lambda: log.read_text().splitlines() if log.exists() else []
+
+
+def test_flag_first_differing_check_without_a_category_builds_under_no_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p)
+    expect(builds() == ["-"], f"only the contract's build: {builds()}")
+    expect(out["result"] == "differ" and not any(k in out for k in CLAIM_FIELDS), f"nothing about alternates: {out}")
+    expect(not (p.root / ".decomp" / "claim").exists(), "no checkpoint is kept")
+
+
+def test_flag_check_with_the_optimization_category_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p, "--category", "optimization")
+    expect(builds() == ["-", "speed", "size"], f"one build under each alternate, in the contract's order: {builds()}")
+    expect(out["alternates_tried"] == ["speed", "size"], f"the output names those tried: {out}")
+    for category in sorted(set(GATE_CLOSES) - {"optimization", "build-fail"}):
+        p, builds = claim_project(sub(base, category))
+        checked(p, "--category", category)
+        expect(builds() == ["-"], f"{category} tries no alternate: {builds()}")
+
+
+def test_flag_check_after_three_attempts_with_no_fall_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base, source=STUCK)
+    for n, want in enumerate((["-"], ["-"] * 2, ["-"] * 3 + ["speed", "size"])):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+        expect(builds() == want, f"attempt {n + 1}: {builds()}")
+    expect(out["alternates_tried"] == ["speed", "size"] and "flag_claim" not in out,
+           f"no alternate matched, so there is no claim: {out}")
+    expect(not (p.root / ".decomp" / "claim").exists(), "no checkpoint is kept without a claim")
+    p, builds = claim_project(sub(base, "falling"), source=STUCK)
+    for wrong in (3, 2, 1):
+        check_with(p, wrong)
+    expect(builds() == ["-"] * 3, f"a falling count is no stall: {builds()}")
+
+
+def test_flag_check_with_the_explicit_option_builds_once_under_each_alternate(base):
+    p, builds = claim_project(base)
+    out = checked(p, "--alternates")
+    expect(builds() == ["-", "speed", "size"] and out["flag_claim"] == "speed", f"{builds()}: {out}")
+    expect(trail(p)[-1]["category"] == "", f"the option gives the attempt no category: {trail(p)}")
+
+
+def test_flag_check_that_matches_fails_to_build_or_is_refused_tries_no_alternate(base):
+    for (result, source, per_check), args in itertools.product(
+            FAILURES + (("bytes-match", CLEAN, 1),), (("--alternates",), ("--category", "optimization"))):
+        p, builds = claim_project(sub(base, f"{result}{args[0]}"), source=source)
+        out = checked(p, *args)
+        expect(out["result"] == result and builds() == ["-"] * per_check, f"{result} {args}: {builds()}")
+        expect(not any(k in out for k in CLAIM_FIELDS), f"{result} {args}: nothing about alternates: {out}")
+
+
+def test_flag_claim_names_the_alternate_and_the_result_stays_differ(base):
+    p, builds = claim_project(base)
+    r = p.run("check", TID, "--category", "optimization")
+    out = json.loads(r.stdout.splitlines()[0])
+    expect(r.returncode == 0 and out["flag_claim"] == "speed", "the claim names the alternate that matched", r)
+    expect((out["result"], out["differ_bytes"]) == ("differ", 2), "the result is the contract's build's", r)
+    expect(Path(out["report"]).read_text() == "built under the contract's flags\n",
+           f"the report is the contract's build's: {Path(out['report']).read_text()!r}")
+    expect("`speed`" in r.stdout.splitlines()[1] and "local: differ" in r.stdout.splitlines()[1],
+           "a line after the JSON tells the writer to stop and what to report", r)
+    got = trail(p)
+    expect(len(got) == 1 and (got[0]["result"], got[0]["differ_bytes"], got[0]["category"]) == ("differ", 2, "optimization"),
+           f"one attempt, a difference: {got}")
+    expect(not (p.root / "ledger").exists() and p.status() == "open", "a claim records no match")
+    expect(p.temp_left() == [], f"no temp folder is left: {p.temp_left()}")
+
+
+def test_flag_claim_keeps_the_source_that_matched_and_its_hash(base):
+    p, builds = claim_project(base)
+    held = (p.root / SOURCE).read_bytes()
+    checked(p, "--category", "optimization")
+    kept = p.root / ".decomp" / "claim" / TID
+    claim = json.loads((kept / "claim.json").read_text())
+    expect((kept / "u0001.c").read_bytes() == held, "the checkpoint holds the source that matched")
+    expect((claim["ticket"], claim["alternate"], claim["source"], claim["source_sha256"])
+           == (TID, "speed", SOURCE, sha(held)), f"the checkpoint names its claim: {claim}")
+    expect(p.git("status", "--porcelain") == "", "the checkpoint is never something git would commit")
+    p.write(SOURCE, STUCK)
+    out = checked(p, "--category", "optimization")
+    expect("flag_claim" not in out and (kept / "u0001.c").read_bytes() == held,
+           f"a later check without a claim leaves the checkpoint: {out}")
+
+
+def test_flag_claim_matching_under_two_alternates_names_the_first_and_keeps_both(base):
+    p, builds = claim_project(base, source=FLAGGED + "/* FLAGS size */\n")
+    out = checked(p, "--alternates")
+    claim = json.loads((p.root / ".decomp" / "claim" / TID / "claim.json").read_text())
+    expect(out["flag_claim"] == "speed" and claim["matched"] == ["speed", "size"], f"{out}: {claim}")
+
+
+def test_flag_claim_does_not_open_template_search(base):
+    p, builds = claim_project(base)
+    for n in range(3):
+        p.write(SOURCE, FLAGGED + f"/* {n} */\n")
+        out = checked(p)
+    expect(out["flag_claim"] == "speed", f"the stall tried the alternates: {out}")
+    expect(out["search_open"] is False and "flag claim" in out["search_reason"], f"the claim keeps the gate closed: {out}")
+    r, summary = search(p, MATCHING)
+    expect(r.returncode == 1 and summary is None and "flag claim" in r.stderr, "search refuses with the reason", r)
+    p, builds = claim_project(sub(base, "none"), source=STUCK)
+    for n in range(3):
+        p.write(SOURCE, STUCK + f"/* {n} */\n")
+        out = checked(p)
+    expect("flag_claim" not in out and out["search_open"] is True, f"a stall without a claim opens it as before: {out}")
+
+
+def test_flag_template_round_builds_under_no_alternate(base):
+    p, builds = claim_project(base, source=STUCK)
+    checked(p, "--category", "register-allocation")
+    r, out = search(p, NEVER)
+    expect(out is not None and out["counts"]["compiled"] >= 1, "the round should build candidates", r)
+    expect(len(builds()) > 1 and set(builds()) == {"-"}, f"every build is the contract's: {builds()}")
+
+
+def test_flag_unchanged_check_replays_the_claim_and_builds_nothing(base):
+    p, builds = claim_project(base)
+    first = p.run("check", TID, "--category", "optimization")
+    records = trail(p)
+    again = p.run("check", TID)
+    out = json.loads(again.stdout.splitlines()[0])
+    expect(builds() == ["-", "speed", "size"] and trail(p) == records, f"the repeat builds and records nothing: {builds()}")
+    expect(out["unchanged"] is True and out["flag_claim"] == "speed" and out["alternates_tried"] == ["speed", "size"]
+           and (out["result"], out["differ_bytes"]) == ("differ", 2), f"the repeat replays the claim: {out}")
+    expect(again.stdout.splitlines()[1:] == first.stdout.splitlines()[1:], "the claim's line is printed again", again)
+    out = checked(p, "--force", "--category", "optimization")
+    expect(builds() == ["-", "speed", "size"] * 2 and out["flag_claim"] == "speed" and "unchanged" not in out,
+           f"--force builds under the contract's flags and each alternate again: {builds()}")
+
+
+def test_flag_check_builds_again_after_the_contracts_alternates_change(base):
+    p, builds = claim_project(base)
+    checked(p, "--category", "optimization")
+    contract = json.loads((p.root / "decomp.json").read_text())
+    p.write("decomp.json", json.dumps(dict(contract, alternates=[flag_set("small", "-small"), flag_set("speed", "-speed")])))
+    out = checked(p, "--category", "optimization")
+    expect("unchanged" not in out and builds() == ["-", "speed", "size", "-", "small", "speed"],
+           f"the same source builds again, under the new alternates: {builds()}")
+    expect(out["flag_claim"] == "speed" and len(trail(p)) == 2, f"it is a new attempt: {out}")
+
+
+def test_flag_unchanged_check_tries_the_alternates_once_when_asked(base):
+    for d, args in each(base, (("--category", "optimization"), ("--alternates",))):
+        p, builds = claim_project(d)
+        checked(p)
+        records = trail(p)
+        out = checked(p, *args)
+        expect(builds() == ["-", "speed", "size"], f"{args}: each alternate is built, the contract's build is not: {builds()}")
+        expect(out["unchanged"] is True and out["flag_claim"] == "speed" and trail(p) == records,
+               f"{args}: it is no attempt, and it carries the claim: {out}")
+        expect("alternate" in out["note"] and "nothing was built" not in out["note"], f"{args}: the note says so: {out}")
+        again = checked(p, *args)
+        expect(builds() == ["-", "speed", "size"] and again["flag_claim"] == "speed"
+               and "nothing was built" in again["note"], f"{args}: asked again, it builds nothing: {again}")
+
+
+def test_flag_check_skips_an_alternate_whose_compiler_is_not_usable_here(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p, builds = claim_project(base, [other, flag_set("speed")], config={"compiler": "compiler"},
+                              manifest=two_compilers(), installed=("compiler",))
+    out = checked(p, "--alternates")
+    expect(builds() == ["-", "speed"] and out["alternates_skipped"] == ["next"] and out["alternates_tried"] == ["speed"],
+           f"the check goes on without the alternate it cannot build: {out}")
+    expect(out["flag_claim"] == "speed", f"the others are still tried: {out}")
+
+
+def test_flag_contract_without_alternates_checks_as_before(base):
+    for d, value in each(base, [None, "None", []]):
+        p, builds = claim_project(d, value)
+        for n, args in enumerate((("--category", "optimization"), ("--alternates",), (), ())):
+            p.write(SOURCE, FLAGGED + f"/* {n} */\n")
+            out = checked(p, *args)
+            expect(set(out) == {"result", "differ_bytes", "report", "search_open", "search_reason", "debt"},
+                   f"{value!r} {args}: the output is as before: {out}")
+        expect(builds() == ["-"] * 4, f"{value!r}: only the contract's builds: {builds()}")
+        expect(not (p.root / ".decomp" / "claim").exists(), f"{value!r}: no checkpoint")
+
+
+def claimed_branch(base, source=FLAGGED, **kw):
+    """A claim project whose one ticket is claimed, with the writer's branch holding `source`.
+    Returns (project, the builds so far, the sha256 of the source the branch holds)."""
+    p, builds = claim_project(base, **kw)
+    p.branch(f"w/{TID}", {SOURCE: source + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0, "claim should pass", r)
+    held = subprocess.run(["git", "show", f"w/{TID}:{SOURCE}"], cwd=p.root, capture_output=True).stdout
+    return p, builds, sha(held)
+
+
+def verify_claim(p, alternate="speed"):
+    """Run `verify` as the coordinator does on a reported flag claim. Returns (the run, its JSON line or None)."""
+    r = p.run("verify", TID, "--model", "m", "--category", "optimization", "--alternate", alternate)
+    line = r.stdout.splitlines()[:1]
+    return r, json.loads(line[0]) if line and line[0].startswith("{") else None
+
+
+def flag_claims(p):
+    return [e for e in events(p) if e["event"] == "flag-claim"]
+
+
+def test_flag_verify_confirms_the_claim_in_a_clean_tree_and_records_the_event(base):
+    p, builds, held = claimed_branch(base)
+    r, out = verify_claim(p)
+    expect(r.returncode == 4 and (out["result"], out["differ_bytes"], out["flag_claim"]) == ("differ", 2, "speed"),
+           "the result is the contract's build's, and the claim names the alternate", r)
+    expect(builds() == ["-", "speed"], f"one build under the contract's flags and one under the alternate: {builds()}")
+    got = flag_claims(p)
+    expect(len(got) == 1, f"one flag-claim event: {events(p)}", r)
+    expect((got[0]["ticket"], got[0]["unit"], got[0]["alternate"], got[0]["source_sha256"]) == (TID, UNIT, "speed", held),
+           f"the event names the ticket, unit, alternate and source: {got[0]}")
+    evidence = p.root / got[0]["evidence"]
+    expect(evidence.read_text() == "built under speed\n", f"the evidence is the alternate's diff report: {got[0]}")
+    attempts = p.lines("attempts.jsonl")
+    expect(len(attempts) == 1 and (attempts[0]["result"], attempts[0]["differ_bytes"], attempts[0]["flag_claim"])
+           == ("differ", 2, "speed"), f"the attempt is a difference that carries the claim: {attempts}")
+    expect((p.root / attempts[0]["evidence"]).read_text() == "built under the contract's flags\n",
+           "the attempt's evidence stays the contract's build's")
+    expect(p.temp_left() == [], f"no temp folder is left: {p.temp_left()}")
+
+
+def test_flag_verify_parks_the_ticket_keeps_the_branch_and_records_no_match(base):
+    p, builds, held = claimed_branch(base)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract" and p.status() == "blocked-contract", "the ticket is parked", r)
+    expect(p.git("rev-parse", "--verify", f"w/{TID}").strip(), "the writer's branch is kept")
+    expect(p.lines("matches.jsonl") == [], f"no match is recorded: {p.lines('matches.jsonl')}")
+    expect(p.claims() == {} and not p.lock_file(f"unit-{UNIT}").exists(), "the parked ticket holds no claim")
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    report = p.run("report")
+    expect(report_line(report, "bytes:").split()[0] == "0" and report_line(report, "functions:").split()[0] == "0",
+           "a parked ticket is counted as matched nowhere", report)
+    expect(report_line(report, "credit:").strip() == "none" and report_line(report, "state:").strip() == "stuck",
+           "it earns no credit and is no ready work", report)
+    for args in (["audit", TID, "pass", "--auditor", "a1"], ["integrate", TID], ["claim", TID, "--by", "w2"]):
+        r = p.run(*args)
+        expect(r.returncode == 1 and f"{TID} is blocked-contract" in r.stderr, f"{args[0]} refuses a parked ticket", r)
+
+
+def report_of(p):
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    return p.run("report")
+
+
+def claim_lines_of(r):
+    return [l for l in r.stdout.splitlines() if l.startswith("flag-claim:")]
+
+
+def test_flag_report_prints_the_alternate_and_ticket_of_a_unit_with_claims_and_no_matches(base):
+    p, builds, held = claimed_branch(base)
+    verify_claim(p)
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | speed: {TID} | matched under own flags: 0"],
+           f"one line, no suspect mark: {claim_lines_of(r)}", r)
+    expect(sum(l.startswith("FLAG-CLAIM:") and "/decomp-setup" in l for l in r.stdout.splitlines()) == 1,
+           "one FLAG-CLAIM line names /decomp-setup", r)
+
+
+def test_flag_report_marks_a_suspect_boundary_and_counts_the_matches_under_own_flags(base):
+    p, builds, held = claimed_branch(base)
+    add_ticket(p, UNIT, "00401100", "SMALL", 37, "0x00401100", status="integrated")
+    add_ticket(p, UNIT, "00401200", "SMALL", 37, "0x00401200", status="matched")
+    verify_claim(p)
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | speed: {TID} | matched under own flags: 2 | SUSPECT-BOUNDARY"],
+           f"{claim_lines_of(r)}", r)
+    expect(report_line(r, "functions:").split()[0] == "2", "the parked ticket is not counted as matched", r)
+
+
+def test_flag_report_lists_claims_per_alternate_in_one_unit(base):
+    p, builds, held = claimed_branch(base)
+    verify_claim(p)
+    add_ticket(p, UNIT, "00401100", "SMALL", 37, "0x00401100", status="blocked-contract")
+    add_ticket(p, UNIT, "00401200", "SMALL", 37, "0x00401200", status="blocked-contract")
+    with (p.root / "ledger" / "events.jsonl").open("a") as f:
+        for key, alt in (("00401100", "size"), ("00401200", "speed")):
+            f.write(json.dumps({"unix": 1, "ticket": f"{UNIT}-{key}", "event": "flag-claim", "unit": UNIT,
+                                "alternate": alt, "source_sha256": "x", "evidence": "e", "attempt": 1}) + "\n")
+    r = report_of(p)
+    expect(claim_lines_of(r) == [f"flag-claim: {UNIT} | size: {UNIT}-00401100 | speed: {TID}, {UNIT}-00401200"
+                                 " | matched under own flags: 0"], f"{claim_lines_of(r)}", r)
+
+
+def test_flag_report_prints_no_claim_line_without_an_open_claim(base):
+    for d, closed in each(base, [False, True]):
+        p, builds, held = claimed_branch(d)
+        if closed:
+            verify_claim(p)
+            p.write(f"tickets/{UNIT}/{TID}.md", ticket_text(TID, ADDRESS, SOURCE, "open"))  # the unit's flags changed
+        r = report_of(p)
+        expect("flag-claim" not in r.stdout.lower(), f"closed={closed}: no claim line", r)
+
+
+def seed_small_attempts(p, n):
+    (p.root / "ledger").mkdir(exist_ok=True)
+    with (p.root / "ledger" / "attempts.jsonl").open("a") as f:
+        for i in range(n):
+            f.write(json.dumps({"unix": 1 + i, "ticket": TID, "tier": "SMALL", "result": "differ", "category": "regalloc",
+                                "differ_bytes": 4}) + "\n")
+
+
+def test_flag_early_warning_names_the_alternates_when_the_contract_lists_any(base):
+    p, builds = claim_project(base)
+    seed_small_attempts(p, 10)
+    r = report_of(p)
+    line = [l for l in r.stdout.splitlines() if l.startswith("EARLY-WARNING:")]
+    expect(len(line) == 1 and "speed, size" in line[0] and "first" in line[0], f"{line}", r)
+
+
+def test_flag_early_warning_reads_as_before_when_the_contract_lists_none(base):
+    for d, value in each(base, [None, "None", []]):
+        p, builds = claim_project(d, value)
+        seed_small_attempts(p, 10)
+        r = report_of(p)
+        line = [l for l in r.stdout.splitlines() if l.startswith("EARLY-WARNING:")]
+        expect(line == ["EARLY-WARNING: 10 TINY/SMALL attempts, no match. Suspect the contract's compiler or flags; "
+                        "stop and tell the user to revisit /decomp-setup."], f"{value!r}: {line}", r)
+
+
+def test_flag_verify_records_no_claim_when_the_clean_tree_differs_under_the_alternate(base):
+    for d, (alternate, source, want) in each(base, [("size", FLAGGED, ["-", "size"]),
+                                                    ("speed", MARK + "SYNTAX_ERROR /* FLAGS speed */\n", ["-"])]):
+        p, builds, held = claimed_branch(d, source=source)
+        r, out = verify_claim(p, alternate)
+        expect(r.returncode == 4 and out["flag_claim"] is None and "status" not in out, f"{alternate}: no claim", r)
+        expect(builds() == want, f"{alternate}: {builds()}")
+        expect(flag_claims(p) == [] and p.status() == "claimed", f"{alternate}: nothing is recorded as a claim", r)
+        attempts = p.lines("attempts.jsonl")
+        expect(len(attempts) == 1 and set(attempts[0]) == ATTEMPT_FIELDS and attempts[0]["result"] != "bytes-match",
+               f"{alternate}: the attempt is judged as an ordinary one: {attempts}")
+        expect(sorted(x.name for x in (p.root / "ledger" / "evidence").iterdir()) == [f"{TID}-a001.txt"],
+               f"{alternate}: no evidence of a claim is kept")
+
+
+def test_flag_verify_that_matches_under_the_contracts_flags_is_an_ordinary_match(base):
+    p, builds, held = claimed_branch(base, source=CLEAN + "/* FLAGS speed */\n")
+    r, out = verify_claim(p)
+    expect(r.returncode == 0 and out["result"] == "bytes-match" and out["flag_claim"] is None, "an ordinary match", r)
+    expect(builds() == ["-"] and flag_claims(p) == [] and p.status() == "bytes-match",
+           f"no build under the alternate and no claim: {builds()}")
+    expect(set(p.lines("attempts.jsonl")[0]) == ATTEMPT_FIELDS, "the attempt's fields are as before")
+
+
+def test_flag_verify_refuses_an_alternate_the_contract_does_not_list(base):
+    for d, (value, name) in each(base, [(("speed", "size"), "fast"), (None, "speed"), ("None", "speed")]):
+        p, builds, held = claimed_branch(d, alternates=value)
+        r, out = verify_claim(p, name)
+        expect(r.returncode == 1 and out is None and f"`{name}`" in r.stderr, f"{value}: verify refuses {name}", r)
+        expect(builds() == [] and not (p.root / "ledger").exists() and p.status() == "claimed",
+               f"{value}: nothing is built or recorded: {builds()}")
+
+
+def test_flag_verify_stops_on_an_alternate_whose_compiler_is_not_usable_here(base):
+    other = {"name": "next", "compiler": "compiler2", "evidence": "the version-equivalence probe"}
+    p, builds, held = claimed_branch(base, alternates=[other], config={"compiler": "compiler"},
+                                     manifest=two_compilers(), installed=("compiler",))
+    r, out = verify_claim(p, "next")
+    expect(r.returncode == ENV_EXIT and out is None and "compiler2" in r.stderr, "exit 6 names the compiler", r)
+    expect(builds() == [] and not (p.root / "ledger").exists() and p.status() == "claimed", "nothing is recorded")
+
+
+def test_flag_verify_keeps_the_guardrails_ahead_of_any_build_under_the_alternate(base):
+    p, builds = claim_project(base, status="claimed")
+    p.branch(f"w/{TID}", {SOURCE: FLAGGED + "/* w */\n", "symbols.json": '{"f": "0x00401000"}\n'})
+    r, out = verify_claim(p)
+    expect(r.returncode == 4 and out["result"] == "guardrail" and out["flag_claim"] is None, "the guardrail stands", r)
+    expect(builds() == [] and flag_claims(p) == [] and p.status() == "claimed", f"no build, no claim: {builds()}")
+    p, builds, held = claimed_branch(sub(base, "asm"), source=MARK + "__asm { nop } /* FLAGS speed */\n")
+    r, out = verify_claim(p)
+    expect(out["result"] == "guardrail" and builds() == [] and flag_claims(p) == [],
+           f"a source the scan refuses is never built under an alternate: {builds()}", r)
+
+
+def test_flag_next_omits_a_parked_ticket_and_offers_its_unit_to_one_writer(base):
+    second, third = f"{UNIT}-00402000", f"{UNIT}-00403000"
+    p, builds = claim_project(base)
+    for tid, address in ((second, "0x00402000"), (third, "0x00403000")):
+        p.write(f"tickets/{UNIT}/{tid}.md", ticket_text(tid, address, SOURCE, "open"))
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "more tickets")
+    p.branch(f"w/{TID}", {SOURCE: FLAGGED + "/* w */\n"})
+    r = p.run("claim", TID, "--by", "w1")
+    expect(r.returncode == 0 and listed(p.run("next", "--n", "5")) == [], "the unit is held while the writer works", r)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract", "the ticket is parked", r)
+    r = p.run("next", "--n", "5")
+    expect(listed(r) == [second], "next omits the parked ticket and offers one other ticket of its unit", r)
+    r = p.run("next", "--n", "5", "--first", TID, "--reason", "the user asked")
+    expect(r.returncode == 1 and "not a ready ticket" in r.stderr, "a parked ticket is never put first", r)
+    r = p.run("claim", second, "--by", "w2")
+    expect(r.returncode == 0 and listed(p.run("next", "--n", "5")) == [], "one writer per unit still holds", r)
+
+
+# ---- a parked ticket after the unit's flags change: `unpark`, then the ordinary verify and audit ----
+
+# Differs under any alternate when the source says ONLYPLAIN, so a match under the contract's flags can regress.
+LOSS_DIFF_PY = CLAIM_DIFF_PY.replace(
+    'n = 0 if name and "FLAGS " + name in text else text.count("WRONG")',
+    'n = 0 if name and "FLAGS " + name in text else text.count("WRONG") + (3 if name and "ONLYPLAIN" in text else 0)')
+
+
+def accept_flags(p, unit_alternates):
+    """The contract naming each unit's flags: what a candidate merged by /decomp-setup leaves in decomp.json."""
+    p.write("decomp.json", config_with(p, unit_alternates=unit_alternates))
+
+
+def parked(base, **kw):
+    p, builds, held = claimed_branch(base, **kw)
+    r, out = verify_claim(p)
+    expect(out["status"] == "blocked-contract", "the ticket is parked", r)
+    return p, builds, held
+
+
+def test_flag_unpark_after_the_contract_names_the_alternate_verifies_the_kept_branch(base):
+    p, builds, held = parked(base)
+    accept_flags(p, {UNIT: "speed"})
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 0 and p.status() == "claimed" and p.claims() == {TID: "c1"},
+           "the ticket returns to the coordinator, who holds the unit", r)
+    before = builds()
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 0 and '"result": "bytes-match"' in r.stdout, "the ordinary verify records a match", r)
+    expect(builds()[len(before):] == ["speed"], f"it builds under the unit's flags and no other: {builds()}")
+    expect(p.status() == "bytes-match" and flag_claims(p) == flag_claims(p)[:1], "the claim event stays as it was", r)
+    r = p.run("audit", TID, "pass", "--auditor", "a1")
+    expect(r.returncode == 0 and p.status() == "matched" and len(p.lines("matches.jsonl")) == 1,
+           "the ordinary audit makes it a match like any other", r)
+
+
+def test_flag_unpark_leaves_a_ticket_parked_when_its_units_flags_did_not_change(base):
+    for d, (contract, why) in each(base, [({}, "no flags named"), ({UNIT: "size"}, "another alternate"),
+                                          ({"u0009": "speed"}, "another unit")]):
+        p, builds, held = parked(d)
+        accept_flags(p, contract)
+        r = p.run("unpark", TID, "--by", "c1")
+        expect(r.returncode == 1 and "blocked-contract" in r.stderr and "speed" in r.stderr,
+               f"{why}: unpark refuses and names the claimed alternate", r)
+        expect(p.status() == "blocked-contract" and p.claims() == {} and not p.lock_file(f"unit-{UNIT}").exists(),
+               f"{why}: the ticket stays parked and holds nothing")
+        r = report_of(p)
+        expect(len(claim_lines_of(r)) == 1, f"{why}: report still lists the claim", r)
+
+
+def test_flag_unpark_refuses_a_ticket_that_is_not_parked(base):
+    p, builds, held = claimed_branch(base)
+    accept_flags(p, {UNIT: "speed"})
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 1 and f"{TID} is claimed" in r.stderr, "only a parked ticket is unparked", r)
+
+
+def test_flag_parked_ticket_that_does_not_match_under_the_changed_flags_returns_to_open(base):
+    p, builds, held = parked(base)
+    p.write("decomp.json", config_with(p, unit_alternates={UNIT: "speed"}, banned=["WRONG_now"]))  # a rule the source trips
+    r = p.run("unpark", TID, "--by", "c1")
+    expect(r.returncode == 0, "the contract names the claimed flags, so the ticket returns", r)
+    r = p.run("verify", TID, "--model", "m")
+    expect(r.returncode == 4 and p.status() == "claimed", "the kept branch differs under the accepted flags", r)
+    r = p.run("release", TID)
+    expect(r.returncode == 0 and p.status() == "open", "the coordinator returns the ticket to open", r)
+    expect(p.lines("matches.jsonl") == [] and p.claims() == {}, "no match is recorded and nothing is held")
+
+
+def test_flag_changed_flags_rebuild_the_units_matches_and_a_changed_byte_is_a_regression(base):
+    p, builds = claim_project(base, source=MARK + "int f(void) { return 1; } /* ONLYPLAIN */\n", status="integrated",
+                              diff_py=LOSS_DIFF_PY)
+    p.write("expected/00401000.bin", "old\n")
+    p.write("inventory.json", '{"units": [], "functions": []}\n')
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", "started")
+    p.git("tag", "decomp-start")
+    p.branch("c/flags", {"decomp.json": config_with(p, unit_alternates={UNIT: "speed"})})
+    r = p.run("revalidate", "--candidate", "c/flags")
+    expect(r.returncode == 5 and f"REGRESSED {TID}" in r.stdout, "a match whose bytes differ under the flags regresses", r)
+    expect(builds()[-1] == "speed", f"the rebuild used the unit's flags: {builds()}")
+    p.branch("c/other", {"decomp.json": config_with(p, unit_alternates={"u0009": "speed"})})
+    r = p.run("revalidate", "--candidate", "c/other")
+    expect(r.returncode == 0 and builds()[-1] == "-", f"another unit's flags leave this unit's build as it was: {builds()}", r)
+
+
+def test_flag_contract_without_unit_alternates_builds_every_unit_as_before(base):
+    p, builds, held = claimed_branch(base)
+    r = p.run("verify", TID, "--model", "m")
+    expect(builds() == ["-"], f"no name is passed to the build adapter: {builds()}", r)
 
 
 def test_a_search_round_adds_one_attempt_to_the_trail(base):
@@ -3624,6 +5863,31 @@ def test_similar_and_search_favour_the_same_function(base):
     r, _ = similar_reads(sub(base, "similar"), files, "--n", "1")
     got = [l.split()[1] for l in r.stdout.splitlines()]
     expect(got == [near], f"similar names the same function: {got}", r)
+
+
+def test_search_favours_the_function_closest_with_the_address_operands_masked(base):
+    near, files = solved_ticket(2, expected=None)
+    far, more = solved_ticket(3, source="int h(int n) { int k = 0; for (; k < n;) k++; return k; }\n", expected=None)
+    files.update(more)
+    # By raw bytes the function with the other spelling is the closer one.
+    expected = {TID: four_references(CODES, TARGETS), near: four_references(CODES, OTHER_TARGETS),
+                far: four_references(RECODED, TARGETS)}
+    listing = [{"address": f"0x{tid.split('-')[1]}", "size": 37, "unit": tid.split("-")[0], "scope": "in"}
+               for tid in expected]
+    log = Path(base) / "order.log"
+    files.update({"inventory.json": json.dumps({"units": [], "functions": listing}), "tools/refs.py": REFS_ADAPTER,
+                  "ledger/matches.jsonl": matches_ledger(near, far),
+                  "tools/search_build.py": ORDER_BUILD_PY.replace("LOG", repr(str(log)))})
+    p = search_project(base, config={"reference": REFS_CMD}, files=files)
+    (p.root / "expected").mkdir(exist_ok=True)
+    for tid, data in expected.items():
+        (p.root / "expected" / f"{tid.split('-')[1]}.bin").write_bytes(data)
+    tune(p, workers=1)
+    r, out = search(p, LOOP_SPELLINGS)
+    expect(out is not None, "search should print a summary", r)
+    order = [line.split()[1] for line in log.read_text().splitlines()[-3:]]
+    expect(order == ["tag_base", "tag_while", "tag_for"],
+           f"the spelling of the same code at other addresses is tried first: {order}", r)
 
 
 # ---------- template search: the machine-wide slot pool ----------

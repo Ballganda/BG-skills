@@ -8,8 +8,8 @@ Standard library only. Run from the project root: python tools/decomp.py <cmd>.
 Sections are marked by a banner line `# ---------- name ----------`; search for it.
 A new banner also goes in the index below, which a test compares with the banners.
 Sections, in file order: environment; tickets; ledger; ticket lifecycle; build and
-compare; commands; check trail and the template-search gate; template search;
-template search: the priors, and which candidates a block tries when it cannot try
+compare; commands; twins; port; check trail and the template-search gate; flag claims;
+template search; template search: the priors, and which candidates a block tries when it cannot try
 them all; template search: the compile-slot pool; template search: the compiler
 launcher; template search: the block scheduler; template search: tuning and the
 performance log; template search: learning across rounds, mutation, crossover, and
@@ -20,6 +20,7 @@ import atexit
 import codecs
 import collections
 import contextlib
+import functools
 import hashlib
 import heapq
 import itertools
@@ -46,7 +47,7 @@ READY = ("open", "regressed")  # work a writer may claim
 REGRESSABLE = tuple(sorted(MATCHED)) + ("regressed",)  # statuses a regress leaves, in `revalidate` and the lifecycle
 BUSY = ("claimed", "bytes-match", "matched")  # a writer holds the unit
 FINISHED = ("integrated", "revalidated")  # merged into the integration branch
-STATUSES = {"open", "claimed", "blocked-reference", "bytes-match"} | MATCHED | {"regressed"}
+STATUSES = {"open", "claimed", "blocked-reference", "blocked-contract", "bytes-match"} | MATCHED | {"regressed"}
 CATEGORIES = {
     "build-fail", "reference-gap", "signedness", "width", "operator", "control-flow",
     "statement-order", "expression-shape", "register-allocation", "stack-layout",
@@ -67,6 +68,31 @@ NAKED = re.compile(r"(?<![A-Za-z0-9])_*naked_*(?![A-Za-z0-9])")
 PLACEMENT = re.compile(r"(?<![A-Za-z0-9])_*(section|allocate|code_seg|init_seg)_*(?![A-Za-z0-9])")
 CHAR_LITERAL = re.compile(r"'(?:\\[^\n]|[^'\\\n]){1,4}'")
 RAW_STRING = re.compile(r'R"([^()\\\s]{0,16})\(')
+FAKEMATCH = re.compile(r"\bfakematch:")
+IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
+MARKER = re.compile(r"@decomp [\w.-]+")  # the ticket's marker: no comment ban reads it
+# The contract's lists of regexes. Their entries are the user's: this tool holds none.
+PATTERN_KEYS = ("leftover_patterns", "comment_ban_patterns", "placeholder_patterns")
+# The language's own byte types; scan adds each name a typedef or `using` in the project gives one of them.
+BYTE_TYPES = (r"(?:(?:un)?signed\s+)?char", r"(?:std\s*::\s*)?u?int8_t", r"std\s*::\s*byte")
+QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
+POINTER_TYPE = re.compile(
+    r"\s*[A-Za-z_][\w\s]*(?:::\s*[A-Za-z_][\w\s]*)*(?:<[^()]*>\s*)?(?:\*\s*" + QUALIFIERS + r")+"
+    r"|[\w\s*]+\(\s*\*[\s*]*\)\s*\([^()]*\)\s*")  # a pointer to a type, or to a function
+POINTER_CAST_CPP = re.compile(r"\b(?:reinterpret|static)_cast\s*<[^<>()]*\*\s*" + QUALIFIERS + r">\s*$")
+_ATOM = r"(?:(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|sizeof\s*\([^()]*\))"
+CONSTANT_TERM = re.compile(r"[\s(+-]*" + _ATOM + r"(?:[\s)]*(?:\*|<<)[\s(]*" + _ATOM + r")*[\s)]*")
+# What type_definitions reads, in lexed code with directives and layout attributes blanked.
+PREPROCESSOR = re.compile(r"^[ \t]*#(?:[^\n]*\\[ \t]*\n)*[^\n]*", re.M)
+TYPE_ATTRIBUTE = re.compile(
+    r"\b(?:__attribute__|__attribute|__declspec|_declspec|alignas|_Alignas)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+    r"|\[\[[^\[\]]*\]\]")
+TAG_DEFINITION = re.compile(r"\b(?P<key>struct|class|union|enum(?:\s+(?:class|struct))?)\s+(?P<name>[A-Za-z_]\w*)"
+                            r"(?:\s+final)?\s*(?::(?!:)(?:::|[^;:{}()=])*)?\{")
+UNNAMED_BODY = re.compile(r"\b(?P<key>struct|class|union)\s*\{")
+POINTER_DECLARATOR = re.compile(r"\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&^][*&^\s]*(?:(?:const|volatile)\s+)*([A-Za-z_]\w*)")
+SELF_TYPEDEF = re.compile(r"\s*(?:(?:const|volatile)\s+)*(?:struct|class|union|enum)\s+([A-Za-z_]\w*)\s+\1\s*")
+USING_ALIAS = re.compile(r"\busing\s+(?P<name>[A-Za-z_]\w*)\s*=(?P<of>[^;]*);")
 INCLUDE = re.compile(r"[ \t\f\v]*#[ \t]*(include_next|include|import)\b[ \t]*(.*)")
 INCLUDE_NAME = re.compile(r'"([^"\n]+)"|<([^>\n]+)>')
 KEY = re.compile(r"[0-9A-Za-z_.]+")  # a function's key: the part of its ticket id after the unit
@@ -156,6 +182,16 @@ def function_keys(functions):
         seen[key] = f
         keys.append(key)
     return keys
+
+
+def ticket_address(address):
+    """An inventory address as a ticket writes it: a plain one in eight hex digits, any other as it is."""
+    return f"0x{int(address, 16):08X}" if HEX.fullmatch(address) else address
+
+
+def expected_path(f):
+    """The file of an inventory function's original bytes."""
+    return f.get("expected") or f"expected/{f['key']}.bin"
 
 
 def read_inventory():
@@ -511,23 +547,35 @@ def edition_differs(environment, t):
             or same_address(t["address"]) in {same_address(a) for a in held if ":" in a or HEX.fullmatch(a)})
 
 
+def compiler_name(unit):
+    """The tool name the contract gives for this unit's compiler, or '' when it names none."""
+    own, named = CFG.get("unit_compilers", {}).get(unit), unit_alternate(unit)
+    return own or (named and alternates()[named].get("compiler")) or CFG.get("compiler", "")
+
+
 def compiler_for(unit):
     """The manifest tool that builds this unit: its own when the contract maps one, else the default.
 
     Stops with the environment exit when toolchain.json has no such tool for this host.
     """
-    name = CFG.get("unit_compilers", {}).get(unit) or CFG.get("compiler", "")
-    tc = toolchain()
-    if name and name not in {t["name"] for t in tc["tools"]}:
-        where = f"lists only for another host than this one ({sys.platform})" if name in tc["elsewhere"] else "does not list"
-        print(f"ENVIRONMENT: unit {unit} is built with '{name}', which toolchain.json {where}", file=sys.stderr)
-        die("nothing was built or recorded; a unit is never built with another compiler than its own.", ENV_EXIT)
+    name = compiler_name(unit)
+    stop_if_unlisted(name, f"unit {unit}", "a unit is never built with another compiler than its own")
     return name
 
 
+def stop_if_unlisted(name, built, rule):
+    """Stop with the environment exit when toolchain.json has no tool `name` for this host. An empty name passes."""
+    tc = toolchain()
+    if name and name not in {t["name"] for t in tc["tools"]}:
+        where = f"lists only for another host than this one ({sys.platform})" if name in tc["elsewhere"] else "does not list"
+        print(f"ENVIRONMENT: {built} is built with '{name}', which toolchain.json {where}", file=sys.stderr)
+        die(f"nothing was built or recorded; {rule}.", ENV_EXIT)
+
+
 def tools_needed(compilers):
-    """Every tool but the compilers outside these ones (each from compiler_for)."""
+    """Every tool but the compilers outside these ones (each from compiler_for or an alternate)."""
     every = {CFG.get("compiler", "")} | set(CFG.get("unit_compilers", {}).values())
+    every |= {e["compiler"] for e in alternates().values() if e.get("compiler")}
     return {t["name"] for t in toolchain()["tools"]} - (every - set(compilers))
 
 
@@ -603,9 +651,97 @@ def reads_as_allowed(value):
     return None
 
 
+OPTIONAL_KEYS = {  # decomp.json keys a project may leave out, and then behaves as it did before the key
+    "reference": "the reference adapter's command; no contract line gives it, so it is the user's decision",
+    "leftover_patterns": "identifiers to refuse; the user decides each entry",
+    "comment_ban_patterns": "comments to refuse; the user decides each entry",
+    "placeholder_patterns": "names counted as debt; the user decides each entry",
+    "alternates": "other flag sets the evidence left plausible; the user decides each entry",
+    "unit_alternates": "the alternate each unit is built under, once the user accepted its flag claims; the user decides each entry",
+}
+
+
+ALTERNATE_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")  # it goes into a command line as written
+
+
+def alternates():
+    """The contract's alternate flag sets as {name: entry}, in its order. Empty when decomp.json has no list,
+    or holds "None".
+
+    Stops, naming the entry, on one without a usable name of its own, its flags or compiler, or its evidence.
+    """
+    entries = CFG.get("alternates", "None")
+    if entries == "None":
+        return {}
+    shape = '{"name": "<name>", "flags": "<flags>" and/or "compiler": "<tool>", "evidence": "<why>"}'
+    if not isinstance(entries, list):
+        die(f'decomp.json `alternates` must be "None" or a list of {shape}')
+    found = {}
+    for i, e in enumerate(entries, 1):
+        def reject(why):
+            die(f"decomp.json `alternates` entry {i} {json.dumps(e)}: {why}")
+
+        if not isinstance(e, dict):
+            reject(f"it must be {shape}")
+        name, flags, compiler, evidence = (e.get(k) for k in ("name", "flags", "compiler", "evidence"))
+        if not (isinstance(name, str) and ALTERNATE_NAME.fullmatch(name)):
+            reject('it needs a "name" of letters, digits, `.`, `_` and `-`')
+        if name in found:
+            reject("another entry has this name")
+        if flags is None and not compiler:
+            reject('it needs its "flags", or the "compiler" it names')
+        if not (isinstance(flags or "", str) and isinstance(compiler or "", str)):
+            reject('"flags" and "compiler" are strings')
+        if not (isinstance(evidence, str) and evidence.strip()):
+            reject('it needs its "evidence"')
+        found[name] = e
+    return found
+
+
+def unit_alternate(unit):
+    """The name of the alternate the contract builds this unit under, or '' when it names none (the contract's own flags).
+
+    Stops, naming the key, when `unit_alternates` is not a map of unit to one of the contract's alternates.
+    """
+    named = CFG.get("unit_alternates")
+    if named is None or named == "None":
+        return ""
+    if not isinstance(named, dict):
+        die('decomp.json `unit_alternates` must be "None" or a map of unit to the name of one of its `alternates`')
+    name = named.get(unit, "")
+    if name and name not in alternates():
+        die(f"decomp.json `unit_alternates` gives unit {unit} the alternate `{name}`, which `alternates` does not list")
+    return name
+
+
+def pattern_list(key):
+    """The contract list `key` as [(compiled regex, reason)], empty when decomp.json has none.
+
+    Stops, naming the list and the entry, on an entry that is not a valid regex with a reason.
+    """
+    entries = CFG.get(key, [])
+    if not isinstance(entries, list):
+        die(f'decomp.json `{key}` must be a list of {{"pattern": "<regex>", "reason": "<why>"}}')
+    found = []
+    for i, e in enumerate(entries, 1):
+        def reject(why):
+            die(f"decomp.json `{key}` entry {i} {json.dumps(e)}: {why}")
+
+        pattern, reason = (e.get("pattern"), e.get("reason")) if isinstance(e, dict) else (None, None)
+        if not isinstance(pattern, str) or not pattern:
+            reject('it needs a "pattern", a regex')
+        if not isinstance(reason, str) or not reason.strip():
+            reject('it needs a "reason"')
+        try:
+            found.append((re.compile(pattern), reason.strip()))
+        except re.error as error:
+            reject(f"not a valid regex: {error}")
+    return found
+
+
 def cmd_contract_keys(a):
     """Print the decomp.json keys the contract's lines give, for the skill upgrade. An old 'Permuter:' line
-    is read as the 'Template search:' line."""
+    is read as the 'Template search:' line. The optional keys are listed on stderr, apart from that JSON."""
     path = ROOT / "DECOMP.md"
     if not path.exists():
         die("no DECOMP.md; run /decomp-setup")
@@ -620,6 +756,8 @@ def cmd_contract_keys(a):
         die("the contract's template-search (or old permuter) line or fakematch line is missing or unclear; "
             "ask the user which it is and record the answer in the upgrade's ADR.")
     print(json.dumps({"template_search": search, "fakematch": "allowed" if fake else "forbidden"}))
+    for key, what in OPTIONAL_KEYS.items():
+        print(f"optional key `{key}`: {what}", file=sys.stderr)
 
 
 def cmd_provision(a):
@@ -754,6 +892,35 @@ def event_regressed(tid):
     append("events.jsonl", {"unix": now(), "ticket": tid, "event": "regressed"})
 
 
+def event_blocked_at_dispatch(tid):
+    append("events.jsonl", {"unix": now(), "ticket": tid, "event": "blocked-at-dispatch"})
+
+
+def event_unblocked(tid):
+    append("events.jsonl", {"unix": now(), "ticket": tid, "event": "unblocked"})
+
+
+def event_unparked(t, alternate):
+    """A parked ticket returned to the coordinator because the contract now names its claimed alternate for the unit."""
+    append("events.jsonl", {"unix": now(), "ticket": t["id"], "event": "unparked", "unit": t["unit"],
+                            "alternate": alternate})
+
+
+def event_flag_claim(t, alternate, source_sha256, evidence, attempt):
+    """A flag claim that `verify` confirmed in a clean tree: evidence about the unit's flags, never a match."""
+    append("events.jsonl", {"unix": now(), "ticket": t["id"], "event": "flag-claim", "unit": t["unit"],
+                            "alternate": alternate, "source_sha256": source_sha256, "evidence": evidence,
+                            "attempt": attempt})
+
+
+def blocked_at_dispatch(tickets):
+    """The tickets the gap list is blocking now: blocked, and not reopened since the gap list blocked them."""
+    last = {e["ticket"]: e["event"] for e in records("events.jsonl")
+            if e["event"] in ("blocked-at-dispatch", "unblocked")}
+    return [t["id"] for t in tickets
+            if t["status"] == "blocked-reference" and last.get(t["id"]) == "blocked-at-dispatch"]
+
+
 def event_rejected_repair(ref):
     append("events.jsonl", {"unix": now(), "ref": ref, "event": "rejected-repair"})
 
@@ -780,6 +947,8 @@ EVENTS = {  # event: its Move
     "release": Move(("claimed",), "open", UNCLAIMED),
     "block": Move(("claimed",), "blocked-reference", UNCLAIMED),
     "unblock": Move(("blocked-reference",), "open", {}),
+    "park": Move(("claimed",), "blocked-contract", UNCLAIMED),
+    "unpark": Move(("blocked-contract",), "claimed", {}),
     "bytes-match": Move(("claimed",), "bytes-match", {}),
     "audit-pass": Move(("bytes-match",), "matched", {}),
     "audit-fail": Move(("bytes-match",), "claimed", {}),
@@ -816,6 +985,10 @@ def record_audit_fail(t, last, auditor):
 RECORDS = {  # event: what the move writes to the ledger
     "audit-pass": record_audit_pass,
     "audit-fail": record_audit_fail,
+    "block": lambda t, gap_list=False: gap_list and event_blocked_at_dispatch(t["id"]),
+    "unblock": lambda t: event_unblocked(t["id"]),
+    "park": event_flag_claim,
+    "unpark": event_unparked,
     "integrate": lambda t: event_integrated(t["id"]),
     "revalidate-pass": lambda t: event_revalidated(t["id"]),
     "regress": lambda t: event_regressed(t["id"]),
@@ -926,19 +1099,230 @@ def as_directive(inner):
     return "#pragma " + (re.sub(r"\\(.)", r"\1", lit.group(1)) if lit else inner)
 
 
-def scan(text):
-    """Guardrail scan of one source file. Returns a list of violations.
+def byte_types(codes):
+    """A pattern for every byte type name in these lexed texts: the language's own, and the project's names for them."""
+    names = list(BYTE_TYPES)
+    while True:
+        either = "(?:" + "|".join(names) + r")"
+        alias = re.compile(r"\btypedef\s+" + QUALIFIERS + either + r"\s+([A-Za-z_]\w*)\s*;"
+                           r"|\busing\s+([A-Za-z_]\w*)\s*=\s*" + QUALIFIERS + either + r"\s*;")
+        found = [m.group(1) or m.group(2) for code in codes for m in alias.finditer(code)]
+        new = [n for n in dict.fromkeys(found) if n + r"(?!\w)" not in names]
+        if not new:
+            return either
+        names += [n + r"(?!\w)" for n in new]
+
+
+def pointer_arithmetic(code, byte_type):
+    """Where, in lexed code, a field is reached by pointer arithmetic: the offset of each second cast.
+
+    The shape: a pointer cast to a byte pointer, a constant added or taken away, the sum cast to a pointer
+    again, and that pointer dereferenced (`*`, `->` or `[`).
+    """
+    pointed = r"\s*" + QUALIFIERS + byte_type + r"\s*" + QUALIFIERS + r"\*\s*" + QUALIFIERS
+    cast = re.compile(r"\(" + pointed + r"\)|\b(?:reinterpret|static)_cast\s*<" + pointed + r">")
+    casts = [m.start() for m in cast.finditer(code)]
+    if not casts:
+        return []
+    pair, enclosing, stack = {}, [None] * len(code), []
+    for i, c in enumerate(code):
+        enclosing[i] = stack[-1] if stack else None
+        if c in "([{":
+            stack.append(i)
+        elif c in ")]}" and stack:
+            o = stack.pop()
+            pair[o], pair[i] = i, o
+
+    def before(i):
+        """The index of the last character before i that is not space, or -1."""
+        i -= 1
+        while i >= 0 and code[i].isspace():
+            i -= 1
+        return i
+
+    def after(i):
+        """The index of the first character past i that is not space, or len(code)."""
+        i += 1
+        while i < len(code) and code[i].isspace():
+            i += 1
+        return i
+
+    def wrapped(left, right):
+        """The parentheses that hold exactly code[left..right], or None."""
+        o, c = before(left), after(right)
+        return (o, c) if o >= 0 and code[o] == "(" and pair.get(o) == c else None
+
+    def terms(a, end):
+        """The (start, end) of each term of the sum between a and end."""
+        out, depth, i = [], 0, a
+        while i < end:
+            if code[i:i + 2] in ("++", "--", "->"):
+                i += 2
+                continue
+            if code[i] in "([{":
+                depth += 1
+            elif code[i] in ")]}":
+                depth -= 1
+            elif depth == 0 and code[i] in "+-":
+                k = before(i)
+                if k >= a and code[k] not in "*/%<>=&|^!~?:,(+-":  # else it is a sign
+                    out.append((a, i))
+                    a = i + 1
+            i += 1
+        return out + [(a, end)]
+
+    found = []
+    for s in casts:
+        group, parts = enclosing[s], []
+        while group is not None and code[group] == "(" and group in pair:
+            parts = terms(group + 1, pair[group])
+            if len(parts) > 1:
+                break
+            # Parentheses around the byte pointer alone, as in ((char *)p) + 4: the sum is outside them.
+            if code[group + 1:s].strip("( \t\n") or before(group) < 0 or code[before(group)] not in "(+-":
+                break
+            group = enclosing[group]
+        if len(parts) < 2:
+            continue
+        starts_with_cast = any(a <= s < b and not code[a:s].strip("( \t\n") for a, b in parts)
+        if not starts_with_cast or not any(CONSTANT_TERM.fullmatch(code, a, b) for a, b in parts if not a <= s < b):
+            continue
+        left, right = group, pair[group]
+        while wrapped(left, right):
+            left, right = wrapped(left, right)
+        k = before(left)
+        if k >= 0 and code[k] == ")" and k in pair and POINTER_TYPE.fullmatch(code, pair[k] + 1, k):
+            left = pair[k]
+        else:
+            cpp = POINTER_CAST_CPP.search(code, max(0, left - 200), left)
+            if not cpp:
+                continue
+            left = cpp.start()
+        second = left
+        k = before(left)
+        while k >= 0 and code[k] == "(":
+            k = before(k)
+        deref = k >= 0 and code[k] == "*"
+        while not deref and wrapped(left, right):
+            left, right = wrapped(left, right)
+            name = re.search(r"([A-Za-z_]\w*)\s*$", code[max(0, left - 80):left])
+            if name and name.group(1) != "return":  # a call's parentheses: what follows is its result's
+                break
+            deref = code.startswith(("->", "["), after(right))
+        if deref:
+            found.append(second)
+    return found
+
+
+@functools.lru_cache(maxsize=4096)  # a revalidate reads the same headers per ticket
+def type_definitions(text, handles=False):
+    """Each type a source text defines under a plain name: [(name, line number)].
+
+    A struct, class, union or enum with a body, a typedef, and a `using` alias. A use, a forward
+    declaration, and a name given back to its own type (`typedef struct S S;`) define nothing. A type
+    nested in a class, struct or union body belongs to that type, so its name is not listed.
+    With handles, `typedef struct S S;` counts: in a shared header it makes S the header's name.
+    """
+    code = lexed(text.replace("\r\n", "\n").replace("\r", "\n"))[0]
+
+    def blank(m):
+        return re.sub(r"[^\n]", " ", m.group())
+
+    code = TYPE_ATTRIBUTE.sub(blank, PREPROCESSOR.sub(blank, code))
+    tags = list(TAG_DEFINITION.finditer(code))
+    bodies = {m.end() - 1 for m in tags + list(UNNAMED_BODY.finditer(code)) if m.group("key") != "enum"}
+    found = [(m.group("name"), m.start()) for m in tags]
+    for m in re.finditer(r"\btypedef\b", code):
+        depth, parts, start = 0, [], m.end()
+        for i in range(m.end(), len(code)):
+            c = code[i]
+            if c in "([{<":
+                depth += 1
+            elif c in ")]}>":
+                depth -= 1
+            elif depth == 0 and c in ",;":
+                parts.append((start, i))
+                start = i + 1
+                if c == ";":
+                    break
+        if parts and (handles or not SELF_TYPEDEF.fullmatch(code, m.end(), parts[-1][1])):
+            for a, b in parts:
+                name = declared_name(code[a:b])
+                if name:
+                    found.append((name[0], a + name[1]))
+    for m in USING_ALIAS.finditer(code):
+        name = m.group("name")
+        if not re.fullmatch(r"\s*(?:(?:struct|class|union|enum)\s+)?(?:\w*\s*::\s*)*" + name + r"\s*", m.group("of")):
+            found.append((name, m.start("name")))
+    inside, depth, at = [], 0, 0  # inside: the brace depth of each class body that is open
+    nested = {}
+    for i in sorted({p for _, p in found}):
+        for k in range(at, i):
+            if code[k] == "{":
+                depth += 1
+                if k in bodies:
+                    inside.append(depth)
+            elif code[k] == "}":
+                if inside and inside[-1] == depth:
+                    inside.pop()
+                depth -= 1
+        at, nested[i] = i, bool(inside)
+    return sorted({(name, code.count("\n", 0, p) + 1) for name, p in found if not nested[p]}, key=lambda d: d[1])
+
+
+def declared_name(declarator):
+    """The name one typedef declarator gives, and where it stands in it: (name, offset), or None."""
+    flat = declarator
+    while "{" in flat:  # a body's members are not what the typedef names
+        shorter = re.sub(r"\{[^{}]*\}", lambda m: " " * len(m.group()), flat)
+        if shorter == flat:
+            return None
+        flat = shorter
+    m = POINTER_DECLARATOR.search(flat)
+    if m:
+        return m.group(1), m.start(1)
+    flat = flat.rstrip()
+    while flat.endswith((")", "]")):  # an array's size, or a function type's parameters
+        close, depth = flat[-1], 0
+        for i in range(len(flat) - 1, -1, -1):
+            depth += (flat[i] == close) - (flat[i] == ("(" if close == ")" else "["))
+            if depth == 0:
+                break
+        flat = flat[:i].rstrip()
+    m = re.search(r"[A-Za-z_]\w*$", flat)
+    return (m.group(), m.start()) if m else None
+
+
+def shared_types(tree):
+    """The names of the types the shared headers (every file under include/) define."""
+    names = set()
+    for f in (Path(tree) / "include").rglob("*"):
+        if f.is_file():
+            text = f.read_text(encoding="utf-8", errors="replace")
+            names.update(n for n, _ in type_definitions(text, handles=True))
+    return names
+
+
+def scan(text, headers=(), shared=()):
+    """Guardrail scan of one source file. Returns (refusals, debt).
+
+    A refusal is a line of text and fails the attempt. Debt is accepted and only listed, as
+    {"kind", "line", "text"}. headers are the texts of the project files the source includes, read for the
+    names they give the byte types. shared are the type names the shared headers define: the source of a
+    unit may not define one again.
 
     Comments and literals are set aside first, so neither can hide code nor be mistaken for it.
     Forms that hide a directive or a keyword from a line scan are refused, never interpreted.
     """
-    bad = []
+    bad, debt = [], []
     pragmas = [re.compile(a) for a in CFG.get("pragma_allow", [])]
     attributes = [re.compile(a) for a in CFG.get("attribute_allow", [])]
     banned = BANNED + [(b, "contract ban") for b in CFG.get("banned", [])]
+    leftovers, comment_bans, placeholders = (pattern_list(k) for k in PATTERN_KEYS)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     code_text, bare_text = lexed(text)
-    rows = zip(text.split("\n"), code_text.split("\n"), bare_text.split("\n"))
+    lines = text.split("\n")
+    rows = zip(lines, code_text.split("\n"), bare_text.split("\n"))
     for n, (line, code, bare) in enumerate(rows, 1):
         def refuse(why):
             bad.append(f"line {n}: {why}: {line.strip()}")
@@ -978,14 +1362,40 @@ def scan(text):
                 refuse(why)
         if DIRECTIVE_PRAGMA.match(code) and not any(a.search(bare) for a in pragmas):
             refuse("pragma not in allowlist")
-    return bad
+        comment = "".join(c if c != b else " " for c, b in zip(line, bare))  # what bare blanked
+        used = [] if inc else IDENTIFIER.findall(code)  # an include names a file, not an identifier
+        for pattern, reason in leftovers:
+            left = next((x for x in used if pattern.fullmatch(x)), None)
+            if left:
+                refuse(f"decompiler leftover {left} ({reason})")
+        said = MARKER.sub("", comment)
+        for pattern, reason in comment_bans:
+            if pattern.search(said):
+                refuse(f"banned in a comment ({reason})")
+        if any(pattern.fullmatch(x) for pattern, _ in placeholders for x in used):
+            debt.append({"kind": "placeholder-name", "line": n, "text": line.strip()})
+        if FAKEMATCH.search(comment):
+            if CFG.get("fakematch") == "forbidden":
+                refuse("fakematch comment while the fakematch rule is forbidden")
+            else:
+                debt.append({"kind": "steering", "line": n, "text": line.strip()})
+    if shared:
+        for name, n in type_definitions(text):
+            if name in shared:
+                bad.append(f"line {n}: defines {name}, which a shared header defines (guardrail 5: remove the "
+                           f"copy, and report a reference gap if the shared one does not fit): {lines[n - 1].strip()}")
+    names = byte_types([code_text] + [lexed(h)[0] for h in headers])
+    reached = {code_text.count("\n", 0, at) + 1 for at in pointer_arithmetic(code_text, names)}
+    debt += [{"kind": "pointer-arithmetic", "line": n, "text": lines[n - 1].strip()} for n in reached]
+    return bad, sorted(debt, key=lambda d: (d["line"], d["kind"]))
 
 
-def fill(template, t, compiler, obj, report, tree, source=None):
+def fill(template, t, compiler, obj, report, tree, source=None, alternate=""):
+    alternate = alternate or unit_alternate(t["unit"])  # a unit the user moved to an alternate is built under it
     return expand(
         template, id=t["id"], unit=t["unit"], source=source or t["source"], expected=t["expected"],
         address=t["address"], obj=obj, report=report,
-        symbols=Path(tree) / SYMBOLS, compiler=compiler,
+        symbols=Path(tree) / SYMBOLS, compiler=compiler, alternate=alternate,
         tools=Path(tree) / "tools", python=sys.executable,
     )
 
@@ -1004,15 +1414,19 @@ def launch(command, cwd, environment, capture=True):
                           capture_output=True, text=True, errors="replace")
 
 
-def adapter(template, t, compiler, obj, report, tree, environment, source=None):
+def adapter(template, t, compiler, obj, report, tree, environment, source=None, alternate=""):
     """Run one filled build or diff adapter command."""
-    return launch(fill(template, t, compiler, obj, report, tree, source), tree, environment)
+    return launch(fill(template, t, compiler, obj, report, tree, source, alternate), tree, environment)
 
 
-def build_unit(environment, t, compiler, tree, source, objdir, report=""):
-    """Run the build adapter on source (as the template should see it) into objdir. Returns (obj, failure log or '')."""
+def build_unit(environment, t, compiler, tree, source, objdir, report="", alternate=""):
+    """Run the build adapter on source (as the template should see it) into objdir. Returns (obj, failure log or '').
+
+    alternate names one of the contract's alternate flag sets. Only a flag claim's trial gives one; with none,
+    the unit's own set is used: the alternate the contract's `unit_alternates` names for it, else the contract's flags.
+    """
     obj = str(Path(objdir) / f"{t['unit']}.obj")
-    b = adapter(CFG["build"], t, compiler, obj, report, tree, environment, source)
+    b = adapter(CFG["build"], t, compiler, obj, report, tree, environment, source, alternate)
     if b.returncode != 0:
         return obj, (b.stderr or b.stdout)[-4000:]
     return obj, ""
@@ -1047,20 +1461,57 @@ def marker_count(text, tid):
     return len(re.findall(r"(?://|/\*)[ \t]*@decomp " + re.escape(tid) + r"(?![\w.-])", text))
 
 
-def build_and_diff(environment, t, compiler, tree, report):
-    """Build t's unit in tree with compiler (from compiler_for) and compare. Returns (result, differ_bytes, log)."""
+def refusals(tree, source, shared):
+    """What the guardrails refuse in the unit at source in tree, and its source's debt: (refusals, debt).
+
+    shared are the type names the shared headers define (see shared_types).
+    """
+    text = (Path(tree) / source).read_text(encoding="utf-8", errors="replace")
+    headers, outside = included(tree, source)
+    texts = {rel: (Path(tree) / rel).read_text(encoding="utf-8", errors="replace") for rel in headers}
+    bad, owed = scan(text, texts.values(), shared)
+    bad += outside
+    for rel in headers:  # project headers obey the same guardrails, however deep the include chain
+        bad += [f"{rel}: {v}" for v in scan(texts[rel])[0]]
+    return bad, owed
+
+
+def added_refusals(bad, before, source, shared):
+    """Those of bad that the unit in the tree `before` does not already trip, line numbers aside."""
+    def bare(v):
+        return re.sub(r"(^|: )line \d+: ", r"\1", v, count=1)
+
+    held = collections.Counter()
+    if (Path(before) / source).is_file():
+        held.update(bare(v) for v in refusals(before, source, shared)[0])
+    new = []
+    for v in bad:
+        if held[bare(v)]:
+            held[bare(v)] -= 1
+        else:
+            new.append(v)
+    return new
+
+
+def build_and_diff(environment, t, compiler, tree, report, debt=None, failing=None):
+    """Build t's unit in tree with compiler (from compiler_for) and compare. Returns (result, differ_bytes, log).
+
+    A list given as debt is filled with the debt of the unit's source (see scan), whatever the result.
+    A function given as failing takes the refusals and returns those that still fail: only `revalidate`
+    gives one, to build a match made before a rule was on.
+    """
     src = Path(tree) / t["source"]
     if not src.exists():
         return "build-fail", None, f"missing {t['source']}"
     text = src.read_text(encoding="utf-8", errors="replace")
+    bad, owed = refusals(tree, t["source"], shared_types(tree))
+    if debt is not None:
+        debt += owed
     marks = marker_count(text, t["id"])
     if marks != 1:
         return "guardrail", None, f"expected one '@decomp {t['id']}' marker comment, found {marks}"
-    bad = scan(text)
-    headers, outside = included(tree, t["source"])
-    bad += outside
-    for rel in headers:  # project headers obey the same guardrails, however deep the include chain
-        bad += [f"{rel}: {v}" for v in scan((Path(tree) / rel).read_text(encoding="utf-8", errors="replace"))]
+    if bad and failing:
+        bad = failing(bad)
     if bad:
         return "guardrail", None, "\n".join(bad)
     with temp_folder("obj") as objdir:
@@ -1130,15 +1581,13 @@ def cmd_gen_tickets(a):
     units = {u["id"]: u for u in inv["units"]}
     made = kept = 0
     for f in inv["functions"]:
-        key = f["key"]
         if f["scope"] != "in":
             continue
         tid = f["id"]
-        plain = HEX.fullmatch(f["address"])
         fields = {
-            "id": tid, "unit": f["unit"], "address": f"0x{int(f['address'], 16):08X}" if plain else f["address"],
+            "id": tid, "unit": f["unit"], "address": ticket_address(f["address"]),
             "size": f["size"], "tier": tier(f["size"]), "source": units[f["unit"]]["source"],
-            "expected": f.get("expected") or f"expected/{key}.bin", "status": "open", "claimed_by": "", "claimed_at": "",
+            "expected": expected_path(f), "status": "open", "claimed_by": "", "claimed_at": "",
         }
         body = "## Notes\n"
         if ticket_path(tid).exists():
@@ -1152,6 +1601,31 @@ def cmd_gen_tickets(a):
     print(f"tickets: {made} new, {kept} kept")
 
 
+def next_twins(tickets):
+    """What the twin groups say about the order of `next`: ({ticket id: its open twins}, {ticket id: donor id}).
+
+    An open twin is another member of the ticket's group that is not matched. The second holds the ready tickets
+    a port may settle. Both are empty where the project lacks the inventory or any expected bytes the index is
+    built from.
+    """
+    if not (ROOT / "inventory.json").is_file():
+        return {}, {}
+    lacking = lacking_expected()
+    if lacking:
+        print(f"next: no twin order, since {lacking} has no expected bytes", file=sys.stderr)
+        return {}, {}
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    status = {t["id"]: t["status"] for t in tickets}
+    groups = twin_groups(index)
+    open_twins = {}
+    for g in groups:
+        unmatched = {tid for tid in g if tid in status and status[tid] not in MATCHED}
+        open_twins.update((tid, len(unmatched - {tid})) for tid in g)
+    return open_twins, awaiting_port(groups, port_tries())
+
+
 def cmd_next(a):
     if bool(a.first) != bool(a.reason):
         die("next: --first and --reason go together")
@@ -1159,7 +1633,12 @@ def cmd_next(a):
     busy = {t["unit"] for t in ts if t["status"] in BUSY}
     ready = [t for t in ts if t["status"] in READY and t["unit"] not in busy]
     order = {name: i for i, name in enumerate([n for n, _ in TIERS] + ["LARGE"])}
-    ready.sort(key=lambda t: (order[t["tier"]], int(t["size"]), address_order(t["address"])))
+    open_twins, held = next_twins(ts)
+    ready.sort(key=lambda t: (order[t["tier"]], -open_twins.get(t["id"], 0), int(t["size"]),
+                              address_order(t["address"])))
+    if a.first in held and any(t["id"] == a.first for t in ready):
+        die(f"next --first: {a.first} awaits a port from its twin {held[a.first]}: run port {a.first} first")
+    ready = [t for t in ready if t["id"] not in held]
     if a.first:
         head = next((t for t in ready if t["id"] == a.first), None)
         if not head:
@@ -1197,6 +1676,25 @@ def cmd_claim(a):
     print(f"claimed {a.id}")
 
 
+def cmd_unpark(a):
+    """Return a parked ticket to the coordinator once the contract names its claimed alternate for the unit.
+
+    The ticket is then claimed, and the ordinary `verify` and audit judge its kept branch. One that does not
+    match is released to open as any other. A ticket whose unit's flags did not change stays parked.
+    """
+    t, _ = read_ticket(a.id)
+    refuse_unless(t, "unpark")
+    claim = next((e for e in reversed(records("events.jsonl")) if e["event"] == "flag-claim" and e["ticket"] == a.id), None)
+    if not claim:
+        die(f"{a.id} is blocked-contract with no flag claim on record; nothing names the flags it waits for")
+    named = unit_alternate(t["unit"])
+    if named != claim["alternate"]:
+        die(f"{a.id} stays blocked-contract: its flag claim is for the alternate `{claim['alternate']}`, and the "
+            f"contract builds unit {t['unit']} under {'`' + named + '`' if named else 'its own flags'}. "
+            "The user accepts a unit's flags through /decomp-setup.")
+    print(f"{a.id} -> {move(a.id, 'unpark', by=a.by, alternate=claim['alternate'])}")
+
+
 def cmd_release(a):
     t, _ = read_ticket(a.id)
     if a.to not in ("open", "blocked-reference"):
@@ -1206,12 +1704,22 @@ def cmd_release(a):
     if not may_move(t, event):  # the user typed `release`, so name it and every status it accepts for --to
         accepted = "claimed" if a.to == "blocked-reference" else "claimed or blocked-reference"
         die(f"{a.id} is {t['status']}; release needs {accepted}")
+    gaps = []
+    if a.gap_list:  # read before anything changes: the record must be true
+        if event != "block":
+            die("release --gap-list needs --to blocked-reference")
+        gaps = gap_lines(references_of(t, twin_index()))
+        if not gaps:
+            die(f"{a.id} has no unresolved reference to block on; see `dossier {a.id} --gaps`")
     discard_background(a.id)
     for kept in (check_dir(a.id), *winner_dirs(a.id)):  # the ticket's diff report and winning sources
         remove_tree(kept)
     with contextlib.suppress(OSError):
         (search_dir(a.id) / NOTICES_FILE).unlink()  # the ticket's next round states each adapter notice in full
-    print(f"{a.id} -> {move(a.id, event)}")
+    after = move(a.id, event, **({"gap_list": True} if gaps else {}))
+    if gaps:
+        append_note(a.id, "gap: " + "; ".join(gaps))
+    print(f"{a.id} -> {after}")
 
 
 def run_adapter(name, environment, **values):
@@ -1240,6 +1748,487 @@ def cmd_disasm(a):
     run_adapter("disasm", environment, expected=t["expected"], address=t["address"])
 
 
+REFERENCE_KINDS = ("call", "jump", "data")
+MASKED_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def reference_fault(out, size):
+    """What keeps the reference adapter's answer for a function of `size` bytes from its shape, or ''."""
+    if not isinstance(out, dict):
+        return "its output is not a JSON object"
+    if not (isinstance(out.get("masked_sha256"), str) and MASKED_HASH.fullmatch(out["masked_sha256"])):
+        return "`masked_sha256` must be a SHA-256 in 64 lower-case hex digits"
+    if not isinstance(out.get("references"), list):
+        return "`references` must be a list"
+    last = 0
+    for i, ref in enumerate(out["references"]):
+        ref = ref if isinstance(ref, dict) else {}
+        offset, target = ref.get("offset"), ref.get("target")
+        if not (type(offset) is int and last <= offset < size):
+            return f"reference {i}: `offset` must be a byte offset inside the function, no lower than the one before"
+        if ref.get("kind") not in REFERENCE_KINDS:
+            return f"reference {i}: `kind` must be one of {', '.join(REFERENCE_KINDS)}"
+        if not (isinstance(target, str) and target):
+            return f"reference {i}: `target` must be an address, written as inventory.json writes one"
+        if not isinstance(ref.get("text", ""), str):
+            return f"reference {i}: `text`, where given, must be the string its target holds"
+        last = offset
+    try:
+        masked = bytes.fromhex(out.get("masked_bytes"))
+    except (TypeError, ValueError):
+        masked = b""
+    if len(masked) != size or sha(masked) != out["masked_sha256"]:
+        return f"`masked_bytes` must be the function's {size} bytes in hex, the ones `masked_sha256` is the hash of"
+    return ""
+
+
+def read_references(environment, t):
+    """The reference adapter's answer for function t: its masked bytes, their hash and its references. Exit 1, naming the
+    adapter, when it fails or answers in another shape."""
+    command = tool_command(CFG["reference"], expected=t["expected"], address=t["address"])
+    r = launch(command, ROOT, environment)
+    if r.returncode != 0:
+        die(f"the reference adapter failed (exit {r.returncode}) on {t['id']}: {r.stderr.strip()[-2000:]}")
+    try:
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = None
+    fault = reference_fault(out, t["size"])
+    if fault:
+        die(f"the reference adapter's output for {t['id']} is wrong: {fault}")
+    return out
+
+
+def find_function(name):
+    """A ticket by id; before tickets exist, an inventory function by id, key or address."""
+    if ticket_path(name).exists():
+        return read_ticket(name)[0]
+    if not (ROOT / "inventory.json").exists():
+        die(f"no ticket {name} and no inventory.json")
+    functions = read_inventory()["functions"]
+    found = [f for f in functions if name in (f["id"], f["key"])]
+    found = found or [f for f in functions if same_address(f["address"]) == same_address(name)]
+    if len(found) != 1:
+        die(f"no one function is named {name}: {', '.join(f['id'] for f in found) or 'inventory.json holds none'}")
+    return dict(found[0], expected=expected_path(found[0]))
+
+
+def alternate_fault(environment, t, compiler, name, entry, tree):
+    """Why the build adapter did not build t's unit under the alternate `name`, or ''.
+
+    Given a name, the adapter answers with a JSON line naming the set it built with. One that ignores
+    the name cannot. The object is thrown away: nothing is compared or recorded.
+    """
+    with temp_folder("obj") as objdir:
+        obj = str(Path(objdir) / f"{t['unit']}.obj")
+        b = adapter(CFG["build"], t, compiler, obj, "", tree, environment, alternate=name)
+    if b.returncode != 0:
+        return f"the build adapter failed under alternate `{name}`: {(b.stderr or b.stdout)[-2000:]}"
+    said = None
+    for line in b.stdout.splitlines():
+        with contextlib.suppress(ValueError):
+            out = json.loads(line)
+            if isinstance(out, dict) and "alternate" in out:
+                said = out
+    if not said or said["alternate"] != name:
+        return (f"the build adapter ignored alternate `{name}`: it printed no JSON line "
+                f"naming it, {json.dumps({'alternate': name})}")
+    if "flags" in entry and said.get("flags") != entry["flags"]:
+        return (f"under alternate `{name}` the build adapter built with the flags {json.dumps(said.get('flags'))}, "
+                f"not the contract's {json.dumps(entry['flags'])}")
+    return ""
+
+
+def cmd_alternates(a):
+    """Build one known function under each alternate, to prove the build adapter honours the name. The
+    pipeline check runs it."""
+    sets = alternates()
+    if not sets:
+        print("no alternates in decomp.json: nothing to build")
+        return
+    t, _ = read_ticket(a.id)
+    compilers = {}
+    for name, entry in sets.items():  # every compiler is resolved before anything is built
+        compilers[name] = entry.get("compiler") or compiler_for(t["unit"])
+        stop_if_unlisted(compilers[name], f"alternate `{name}`", "an alternate is built only with its own compiler")
+    environment = doctor(full=False, need=tools_needed(compilers.values()))
+    faults = []
+    for name, entry in sets.items():
+        fault = alternate_fault(environment, t, compilers[name], name, entry, os.getcwd())
+        if fault:
+            faults.append(fault)
+        else:
+            print(f"alternate `{name}`: built {t['id']}" + (f" with {compilers[name]}" if compilers[name] else ""))
+    if faults:
+        die("\n".join(faults))
+
+
+def cmd_refs(a):
+    """Run the reference adapter on one function, check its answer's shape, and print it. The pipeline check
+    proves the adapter with --expect, on a function with a known reference."""
+    if not CFG.get("reference"):
+        if a.expect:
+            die("decomp.json has no `reference` adapter command, so no reference can be proven")
+        print("no reference adapter in decomp.json: nothing to check")
+        return
+    t = find_function(a.function)
+    environment, _ = prepare(t, judge=False)
+    out = read_references(environment, t)
+    if a.expect:
+        offset, kind, target = a.expect
+        if not any(r["offset"] == int(offset, 0) and r["kind"] == kind
+                   and same_address(r["target"]) == same_address(target) for r in out["references"]):
+            die(f"the reference adapter does not report the {kind} at offset {offset} to {target} in {t['id']}; "
+                f"it reports {json.dumps(out['references'])}")
+    print(json.dumps(out))
+
+
+# ---------- twins ----------
+
+def twin_index_path():
+    """The twin index: on this machine only, under .decomp/, shared by every worktree and never committed."""
+    return checkout_dir() / "twins.json"
+
+
+def lacking_expected():
+    """The id of the first in-scope function with no expected bytes, so no twin index can be built, or None."""
+    return next((f["id"] for f in read_inventory()["functions"]
+                 if f["scope"] == "in" and not (ROOT / expected_path(f)).is_file()), None)
+
+
+def twin_index():
+    """Every in-scope function by id, in address order: its size, masked hash, references and masked bytes.
+
+    Without a reference adapter the hash is that of the bytes as they are, there are no references, and
+    no masked bytes are kept.
+    The kept index is used while inventory.json and the adapter's command are the ones it was built from.
+    """
+    command = CFG.get("reference") or ""
+    stamp = {"inventory": sha((ROOT / "inventory.json").read_bytes()), "reference": command, "format": 2}
+    path = twin_index_path()
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        if kept["stamp"] == stamp:
+            return kept["functions"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    mine = sorted((f for f in read_inventory()["functions"] if f["scope"] == "in"),
+                  key=lambda f: address_order(f["address"]))
+    environment = doctor(full=False, need=tools_needed([])) if command else None  # no compiler is run here
+    functions = {}
+    for f in mine:
+        t = dict(f, address=ticket_address(f["address"]), expected=expected_path(f))
+        if not (ROOT / t["expected"]).is_file():
+            die(f"{f['id']} has no expected bytes at {t['expected']}")
+        if command:
+            answer = read_references(environment, t)
+        else:
+            answer = {"masked_sha256": file_sha(ROOT / t["expected"]), "references": []}
+        functions[f["id"]] = {"size": f["size"], "masked_sha256": answer["masked_sha256"],
+                              "references": answer["references"], "masked_bytes": answer.get("masked_bytes")}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"stamp": stamp, "functions": functions}), encoding="utf-8")
+    os.replace(tmp, path)
+    return functions
+
+
+def twin_key(f):
+    """What the twins of one group share, of an entry of the twin index."""
+    return f["size"], f["masked_sha256"], tuple((r["offset"], r["kind"]) for r in f["references"])
+
+
+def twin_groups(index):
+    """The groups of two or more twins, each a list of ids in address order, the largest group first.
+
+    Twins have the same size, the same masked hash, and the same kinds of reference at the same offsets.
+    """
+    groups = {}
+    for tid, f in index.items():
+        groups.setdefault(twin_key(f), []).append(tid)
+    return sorted((g for g in groups.values() if len(g) > 1), key=lambda g: (-len(g), -index[g[0]]["size"]))
+
+
+def cmd_twins(a):
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    groups = twin_groups(index)
+    if a.id:
+        if a.id not in index:
+            die(f"inventory.json has no in-scope function {a.id}")
+        groups = [g for g in groups if a.id in g]
+    if not groups:
+        print(f"{a.id} has no twins" if a.id else "no twins")
+    for g in groups:
+        matched = sum(ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in MATCHED for tid in g)
+        print(f"{index[g[0]]['size']}B {len(g)} members {matched} matched: {' '.join(g)}")
+
+
+def twin_line(tickets, attempts):
+    """The `twins:` line of `report`, or None where the twins cannot be counted, which stderr then explains.
+
+    A report never fails over its twins: building the index may stop on the machine or the reference adapter.
+    An open function is one that is not matched. A match is by port when the ticket's latest byte match, the one
+    that was audited, was verified under the model `twin-port`.
+    """
+    lacking = lacking_expected()
+    if lacking:
+        print(f"report: no twin count, since {lacking} has no expected bytes", file=sys.stderr)
+        return None
+    try:
+        groups = twin_groups(twin_index())
+    except SystemExit:  # the message is on stderr already
+        print("report: no twin count, since the twin index could not be built", file=sys.stderr)
+        return None
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    matched = {t["id"] for t in tickets if t["status"] in MATCHED}
+    unmatched = {t["id"] for t in tickets} - matched
+    waiting = sum(len(unmatched.intersection(g)) for g in groups if matched.intersection(g))
+    verified_by = {r["ticket"]: r["model"] for r in attempts if r["result"] == "bytes-match"}
+    ported = sum(verified_by.get(tid) == PORT_MODEL for tid in matched)
+    return f"twins:     {len(groups)} groups, {waiting} open with a matched twin, {ported} matched by port"
+
+
+# ---------- port ----------
+
+PORTS = "ports.jsonl"  # the ledger of ports tried: one record per pair of ticket and donor source
+PORT_MODEL = "twin-port"  # the model `verify` records for a ported source
+PORTABLE = READY + ("claimed",)  # statuses of a ticket a port may be tried for
+IDENTIFIER = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
+
+
+def marked_span(text, tid):
+    """Where a function's text stands in its unit's source: (its marker's start, the next marker's start or the end).
+    None unless its marker stands once."""
+    marks = list(MARKER.finditer(text))
+    at = [k for k, m in enumerate(marks) if m.group(1) == tid]
+    if len(at) != 1:
+        return None
+    return marks[at[0]].start(), marks[at[0] + 1].start() if at[0] + 1 < len(marks) else len(text)
+
+
+def port_tries():
+    """The pairs of ticket and donor source a port was tried for: {(ticket id, SHA-256 of the donor's text)}."""
+    return {(r["ticket"], r["donor_sha256"]) for r in records(PORTS)}
+
+
+def port_donors(group, read):
+    """The twins of a group a port may copy, in address order: (ticket, its function's text) for each that is audited
+    and integrated. read gives a source file's text by its path, or None."""
+    out = []
+    for tid in group:
+        if not ticket_path(tid).is_file():
+            continue
+        o = read_ticket(tid)[0]
+        text = read(o["source"]) if o["status"] in FINISHED else None
+        span = marked_span(text, tid) if text is not None else None
+        if span:
+            out.append((o, text[span[0]:span[1]]))
+    return out
+
+
+def untried_donor(tid, donors, tried):
+    """The first donor whose source no port of ticket tid has tried, or None."""
+    return next(((o, text) for o, text in donors if (tid, sha(text.encode())) not in tried), None)
+
+
+def awaiting_port(groups, tried):
+    """{ticket id: donor id} for each ready ticket that has a donor no port has tried, in the groups' order.
+    The donors' sources are read from this checkout."""
+    out = {}
+    for g in groups:
+        donors = None
+        for tid in g:
+            if ticket_path(tid).is_file() and read_ticket(tid)[0]["status"] in READY:
+                donors = port_donors(g, checkout_text) if donors is None else donors
+                donor = untried_donor(tid, donors, tried)
+                if donor:
+                    out[tid] = donor[0]["id"]
+    return out
+
+
+def checkout_text(path):
+    """A file of this checkout as text with its line endings kept, or None."""
+    try:
+        with open(ROOT / path, encoding="utf-8", errors="replace", newline="") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def branch_text(ref, path):
+    """A file as a branch holds it, as text with its line endings kept, or None."""
+    r = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT, capture_output=True)
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
+
+
+def names_at(symbols, address, unit):
+    """The names the symbol map gives an address, as code in `unit` may spell them: the global ones first, then the
+    ones private to that unit, without the unit in front."""
+    out = []
+    for name, at in symbols.items():
+        if isinstance(at, str) and same_address(at) == same_address(address):
+            owner, private, own = name.rpartition(":")
+            if not private or owner == unit:
+                out.append((bool(private), own))
+    return [name for _, name in sorted(out)]
+
+
+def source_names(donor, recipient, words):
+    """How a pair of symbol names is spelled in a source holding `words`: (the donor's spelling, the recipient's).
+
+    A name is read as the symbol map spells it. Where no such word stands in the source, the object file decorates
+    the name: the spelling is the longest word the donor's name holds, when the recipient's name is the same but
+    for that word. None when neither reading finds the donor's name.
+    """
+    if donor in words:
+        return donor, recipient
+    for word in sorted((w for w in words if w in donor), key=lambda w: (-len(w), w)):
+        at = donor.find(word)
+        while at >= 0:
+            head, tail = donor[:at], donor[at + len(word):]
+            core = recipient[len(head):len(recipient) - len(tail)]
+            if (recipient.startswith(head) and recipient.endswith(tail) and len(recipient) > len(head) + len(tail)
+                    and IDENTIFIER.fullmatch(core)):
+                return word, core
+            at = donor.find(word, at + 1)
+    return None
+
+
+def port_renames(donor, t, block, index, symbols):
+    """What a port of donor's function text to ticket t renames: (renames, missing, conflict).
+
+    renames is {donor's spelling: recipient's spelling}. missing lists the addresses that need a name the symbol map
+    lacks. conflict says which donor name would become two recipient names, and comes before any missing name. The
+    functions' own addresses are paired, then their references by position: a pair of equal addresses needs no name.
+    """
+    pairs = [(donor["address"], t["address"])] + [
+        (d["target"], r["target"]) for d, r in zip(index[donor["id"]]["references"], index[t["id"]]["references"])]
+    to, missing, named = {}, [], []
+    for d, r in pairs:  # a conflict is one by address, so no name the map gains can settle it
+        theirs, mine = names_at(symbols, d, donor["unit"]), names_at(symbols, r, t["unit"])
+        first = to.setdefault(same_address(d), r)
+        if same_address(first) != same_address(r):
+            first = (names_at(symbols, first, t["unit"]) or [first])[0]
+            return {}, [], f"{(theirs or [d])[0]} would become {first} and {(mine or [r])[0]}"
+        if same_address(d) != same_address(r):
+            missing += [a for a, names in ((d, theirs), (r, mine)) if not names and a not in missing]
+            named.append((theirs, mine))
+    if missing:
+        return {}, missing, ""
+    words, renames = set(IDENTIFIER.findall(lexed(block)[0])), {}
+    for theirs, mine in named:
+        spelled = next(filter(None, (source_names(name, mine[0], words) for name in theirs)), None)
+        if spelled and renames.setdefault(spelled[0], spelled[1]) != spelled[1]:
+            return {}, [], f"{spelled[0]} would become {renames[spelled[0]]} and {spelled[1]}"
+    return renames, [], ""
+
+
+def ported_text(block, tid, renames):
+    """A donor's function text as the ticket tid's: its marker names tid, and each renamed word in code (never in a
+    comment or a literal) is replaced as a whole identifier."""
+    marker = MARKER.match(block)
+    out, at = [block[:marker.start(1)], tid], marker.end(1)
+    for word in IDENTIFIER.finditer(lexed(block)[0], at):
+        if word.group() in renames:
+            out += [block[at:word.start()], renames[word.group()]]
+            at = word.end()
+    text = "".join(out + [block[at:]])
+    return text if text.endswith("\n") else text + "\n"
+
+
+def placed(text, t, block):
+    """A unit's source with a function's text under ticket t's marker.
+
+    It replaces what stands from the marker to the next one. Where the source has no such marker, it goes in
+    address order: before the first marked function at a higher address, else at the end. A marker that stands
+    twice is left for the guardrail scan to refuse.
+    """
+    marks = list(MARKER.finditer(text))
+    span = marked_span(text, t["id"])
+    if not span and any(m.group(1) == t["id"] for m in marks):
+        return text
+    if not span:
+        later = (m.start() for m in marks if ticket_path(m.group(1)).is_file()
+                 and address_order(read_ticket(m.group(1))[0]["address"]) > address_order(t["address"]))
+        span = (next(later, len(text)),) * 2
+    head = text[:span[0]]
+    return head + ("\n" if head and not head.endswith("\n") else "") + block + text[span[1]:]
+
+
+def cmd_port(a):
+    """Port an audited and integrated twin's source to an open ticket, and build and compare it as `check` does.
+    With no ticket, list each ready ticket that has such a twin not yet tried."""
+    index = twin_index()
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: twins are the byte-identical functions only", file=sys.stderr)
+    groups, tried = twin_groups(index), port_tries()
+    if not a.id:
+        for tid, donor in awaiting_port(groups, tried).items():
+            print(f"{tid} {donor}")
+        return
+    t, _ = read_ticket(a.id)
+    if t["status"] not in PORTABLE:
+        die(f"{a.id} is {t['status']}; port needs {', '.join(PORTABLE[:-1])} or {PORTABLE[-1]}")
+    group = next((g for g in groups if a.id in g), None)
+    if not group:
+        die(f"{a.id} has no twins")
+    integ, branch = CFG["integration_branch"], f"w/{a.id}"
+    donors = port_donors(group, lambda path: branch_text(integ, path))
+    if not donors:
+        die(f"no twin of {a.id} is integrated with its source on {integ}: only an audited and integrated twin is a donor")
+    found = untried_donor(a.id, donors, tried)
+    if not found:
+        die(f"already tried: a port of {a.id} from {', '.join(o['id'] for o, _ in donors)}. "
+            "A port is tried once per ticket and donor source, so the ticket goes to a writer")
+    if git("branch", "--list", branch).strip():
+        die(f"the branch {branch} exists, and a port starts it from {integ}: a writer's work is never overwritten. "
+            "Remove the branch first")
+    donor, block = found
+    try:
+        symbols = json.loads(branch_text(integ, SYMBOLS) or "{}")
+    except ValueError:
+        die(f"{SYMBOLS} on {integ} is not JSON")
+    out = {"twin": donor["id"], "result": "", "differ_bytes": None}
+    renames, missing, conflict = port_renames(donor, t, block, index, symbols)
+    if missing:  # no try: the port runs once the map holds the names
+        note = f"gap: a port from twin {donor['id']} needs a name in the symbol map for {', '.join(missing)}"
+        if note not in " ".join(read_ticket(a.id)[1].split()):
+            append_note(a.id, note)
+        print(json.dumps(dict(out, result="gap", missing=missing)))
+        return
+    record = {"ticket": a.id, "unix": now(), "twin": donor["id"], "donor_sha256": sha(block.encode())}
+    if conflict:
+        append(PORTS, dict(record, result="name-conflict", differ_bytes=None))
+        append_note(a.id, f"port of twin {donor['id']}: name-conflict: {conflict}")
+        print(json.dumps(dict(out, result="name-conflict", conflict=conflict)))
+        return
+    environment, compiler = prepare(t)
+    report = check_dir(a.id) / "port.txt"  # beside the report of `check`, which it leaves as it is
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_bytes(b"")
+    with Worktree(integ) as tree:
+        dest = Path(tree) / t["source"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "w", encoding="utf-8", newline="") as f:
+            f.write(placed(branch_text(integ, t["source"]) or "", t, ported_text(block, a.id, renames)))
+        result, n, log = build_and_diff(environment, t, compiler, tree, str(report))
+        if result == "bytes-match":  # the one file, as a writer commits it
+            git("add", "--", t["source"], cwd=tree)
+            git("commit", "-q", "--allow-empty", "-m", f"decomp: {a.id} port of twin {donor['id']}", cwd=tree)
+            git("branch", branch, "HEAD", cwd=tree)
+    append(PORTS, dict(record, result=result, differ_bytes=n))
+    if result == "bytes-match":
+        out["branch"] = branch
+    else:
+        append_note(a.id, f"port of twin {donor['id']}: {result}" + ("" if n is None else f" {n}B"))
+    print(json.dumps(dict(out, result=result, differ_bytes=n, report=str(report))))
+    if log:
+        print(log)
+
+
 # ---------- check trail and the template-search gate ----------
 
 TRAIL = "trail.jsonl"  # the check trail: this machine only, never committed, shared by every worktree
@@ -1256,11 +2245,12 @@ def trail(tid):
     return [r for r in (json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()) if r["ticket"] == tid]
 
 
-def append_trail(tid, by, result, differ_bytes, category):
-    """Add one attempt to the check trail. by is `check` or `search`."""
+def append_trail(tid, by, result, differ_bytes, category, **more):
+    """Add one attempt to the check trail. by is `check` or `search`; more holds the fields only a `check` has."""
     p = checkout_dir() / TRAIL
     p.parent.mkdir(parents=True, exist_ok=True)
-    rec = {"unix": now(), "ticket": tid, "by": by, "result": result, "differ_bytes": differ_bytes, "category": category}
+    rec = {"unix": now(), "ticket": tid, "by": by, "result": result, "differ_bytes": differ_bytes, "category": category,
+           **more}
     with p.open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
 
@@ -1283,6 +2273,10 @@ def gate(t):
     latest = entries[-1]
     if latest["by"] == "check" and latest["result"] == "bytes-match":  # a round's match is not one until check says so
         return False, "the latest check matched"
+    claimed = claimed_alternate(t["id"], entries)
+    if claimed:
+        return False, (f"the latest check made a flag claim: its source matches under the alternate `{claimed}`, "
+                       "which no template fixes")
     category = latest["category"]
     if category in GATE_CLOSES:
         return False, f"the latest category, {category}, needs a stop or a report, which no template fixes"
@@ -1299,20 +2293,185 @@ def check_dir(tid):
     return checkout_dir() / "check" / tid
 
 
+def input_fingerprint(t, compiler, tree):
+    """One hash over all that decides what `check` finds for ticket t in tree. The writer's category is not part of it.
+
+    The files are the source, every project header it reaches, the symbol map, the expected bytes, and
+    everything under tools/ (the adapter scripts that the contract's commands run, and this tool).
+    """
+    tree = Path(tree)
+    files = [t["source"], SYMBOLS, t["expected"]]
+    copied = []  # shared type names the source defines: a header it does not include can give it one
+    if (tree / t["source"]).is_file():
+        files += included(tree, t["source"])[0]
+        text = (tree / t["source"]).read_text(encoding="utf-8", errors="replace")
+        copied = sorted({n for n, _ in type_definitions(text)} & shared_types(tree))
+    files += sorted(p.relative_to(tree).as_posix() for p in (tree / "tools").rglob("*")
+                    if p.is_file() and "__pycache__" not in p.parts)
+    inputs = {"compiler": compiler, "contract": CFG, "address": t["address"],
+              "copied": copied, "environment": environment_stamp(toolchain()),
+              "files": [[f, file_sha(tree / f) if (tree / f).is_file() else None] for f in files]}
+    return sha(json.dumps(inputs, sort_keys=True).encode())
+
+
+def unchanged_check(tid, fingerprint, report):
+    """The ticket's latest `check` record when its result still stands, else None.
+
+    It stands, whatever its result, when it was made from these inputs and the report on disk is the one it
+    left: a check that was killed leaves another. A record without a fingerprint never stands.
+    """
+    last = next((r for r in reversed(trail(tid)) if r["by"] == "check"), {})
+    stands = (last.get("fingerprint") == fingerprint
+              and report.is_file() and file_sha(report) == last.get("report_sha256"))
+    return last if stands else None
+
+
+# ---------- flag claims ----------
+
+ALTERNATES_TRIED = "alternates.json"  # in check_dir: what the ticket's last trial of the alternates found
+FLAG_CLAIM_LINE = ("flag claim: this source equals the original in every byte under the alternate `{name}`, and not "
+                   "under the contract's flags. It is no match. Stop: commit the source and report `local: differ`, "
+                   "category `optimization`, with `{name}` in the note.")
+
+
+def claim_dir(tid):
+    """Where a ticket's flag claim keeps its checkpoint: on this machine only, shared by every worktree."""
+    return checkout_dir() / "claim" / tid
+
+
+def alternates_tried(tid, fingerprint):
+    """What the trial of the alternates found for these inputs of ticket tid, or None when none ran on them."""
+    state = read_json(check_dir(tid) / ALTERNATES_TRIED)
+    return state if fingerprint and state.get("fingerprint") == fingerprint else None
+
+
+def claimed_alternate(tid, entries):
+    """The alternate the ticket's latest `check` (in entries, its trail) made a flag claim under, or None."""
+    last = next((r for r in reversed(entries) if r["by"] == "check"), {})
+    return (alternates_tried(tid, last.get("fingerprint")) or {}).get("flag_claim")
+
+
+def try_alternates(environment, t, compiler, tree):
+    """Build t's unit as tree holds it once under each of the contract's alternates, and compare each build.
+
+    Returns the names (tried, matched, skipped), each in the contract's order. An alternate is skipped when
+    its own compiler is not usable on this machine: the check it belongs to goes on. Each diff report is
+    thrown away with its object, so the report of the contract's build stays the ticket's.
+    """
+    usable = {x["name"] for x in toolchain()["tools"]} - set(environment.unusable)
+    tried, matched, skipped = [], [], []
+    for name, entry in alternates().items():
+        if name == unit_alternate(t["unit"]):  # already the unit's own build
+            continue
+        own = entry.get("compiler") or compiler
+        if own and own not in usable:
+            skipped.append(name)
+            continue
+        tried.append(name)
+        with temp_folder("obj") as objdir:
+            report = str(Path(objdir) / "diff.txt")
+            obj, failure = build_unit(environment, t, own, tree, t["source"], objdir, report, alternate=name)
+            if not failure and diff_unit(environment, t, own, tree, t["source"], obj, report)[0] == "bytes-match":
+                matched.append(name)
+    return tried, matched, skipped
+
+
+def keep_claim(t, tree, matched):
+    """Keep the source that matched under the alternates `matched`, and its hash, as the claim's checkpoint."""
+    data = (Path(tree) / t["source"]).read_bytes()
+    kept = claim_dir(t["id"])
+    remove_tree(kept)
+    kept.mkdir(parents=True)
+    (kept / Path(t["source"]).name).write_bytes(data)
+    claim = {"ticket": t["id"], "unit": t["unit"], "alternate": matched[0], "matched": matched,
+             "source": t["source"], "source_sha256": sha(data), "unix": now()}
+    (kept / "claim.json").write_text(json.dumps(claim, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def alternate_fields(environment, t, compiler, fingerprint, result, asked):
+    """What `check` says about the alternates for a result on these inputs: (fields, whether it built now).
+
+    The alternates are tried once per input fingerprint, only on a `differ`, and only when the writer
+    asked (the `optimization` category or `--alternates`) or the ticket's attempts have stalled. A later
+    check of the same inputs replays what the trial found.
+    """
+    state, built = alternates_tried(t["id"], fingerprint), False
+    if state is None:
+        if result != "differ" or not alternates() or not (asked or stalled(trail(t["id"]))):
+            return {}, False
+        tried, matched, skipped = try_alternates(environment, t, compiler, os.getcwd())
+        state = {"fingerprint": fingerprint, "tried": tried, "skipped": skipped,
+                 "flag_claim": matched[0] if matched else None}
+        if matched:
+            keep_claim(t, os.getcwd(), matched)
+        (check_dir(t["id"]) / ALTERNATES_TRIED).write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+        built = True
+    fields = {"alternates_tried": state["tried"]}
+    if state["skipped"]:
+        fields["alternates_skipped"] = state["skipped"]
+    if state["flag_claim"]:
+        fields["flag_claim"] = state["flag_claim"]
+    return fields, built
+
+
+def clean_tree_claim(environment, t, compiler, tree, name, aid):
+    """Build t's unit in the clean tree under the alternate `name`, and compare: `verify` confirming a flag claim.
+
+    Returns the diff report kept as the claim's evidence, or None, with nothing kept, when that build fails
+    or differs. The source has passed the guardrail scan by now: only a `differ` reaches this.
+    """
+    evidence = ledger(f"evidence/{aid}.{name}.txt")
+    with temp_folder("obj") as objdir:
+        obj, failure = build_unit(environment, t, compiler, tree, t["source"], objdir, str(evidence), alternate=name)
+        if not failure and diff_unit(environment, t, compiler, tree, t["source"], obj, str(evidence))[0] == "bytes-match":
+            evidence.touch()
+            return evidence
+    evidence.unlink(missing_ok=True)
+    return None
+
+
+def print_check(t, result, differ_bytes, report, debt, **more):
+    """The one JSON line of `check`, with the gate as the trail has it now, then the line of a flag claim."""
+    is_open, reason = gate(t)
+    print(json.dumps({"result": result, "differ_bytes": differ_bytes, "report": str(report),
+                      "search_open": is_open, "search_reason": reason, "debt": debt, **more}))
+    if more.get("flag_claim"):
+        print(FLAG_CLAIM_LINE.format(name=more["flag_claim"]))
+
+
 def cmd_check(a):
     t, _ = read_ticket(a.id)
     if a.category and a.category not in CATEGORIES:
         die(f"unknown category {a.category}; the mismatch categories are {', '.join(sorted(CATEGORIES))}")
     environment, compiler = prepare(t)
     report = check_dir(t["id"]) / "diff.txt"  # one path per ticket: this check's report replaces the last one's
+    fingerprint = input_fingerprint(t, compiler, os.getcwd())
+    asked = a.alternates or a.category == "optimization"
+    last = None if a.force else unchanged_check(t["id"], fingerprint, report)
+    if last:  # the contract's build is not repeated and nothing is recorded, so it is no attempt
+        more, built = alternate_fields(environment, t, compiler, fingerprint, last["result"], asked)
+        note = ("nothing that decides the result changed since the last check, so " +
+                ("the contract's build was not repeated and nothing was recorded. The alternates were not yet "
+                 "tried on this source, so each was built once" if built else
+                 "nothing was built or recorded: make a change or stop"))
+        if a.category and a.category != last["category"]:  # a category belongs to the attempt that read it
+            note += f". The category was not updated: that check's stays {last['category'] or 'unset'}"
+        print_check(t, last["result"], last["differ_bytes"], report, last.get("debt", []), unchanged=True, note=note,
+                    **more)
+        if last.get("message"):
+            print(last["message"])
+        return
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(b"")
-    report = str(report)
-    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), report)
+    if a.force:  # judged again in full: what the last trial of the alternates found no longer stands
+        (report.parent / ALTERNATES_TRIED).unlink(missing_ok=True)
+    debt = []
+    result, n, log = build_and_diff(environment, t, compiler, os.getcwd(), str(report), debt)
     category = "" if result == "bytes-match" else a.category or ("build-fail" if result == "build-fail" else "")
-    append_trail(t["id"], "check", result, n, category)
-    is_open, reason = gate(t)
-    print(json.dumps({"result": result, "differ_bytes": n, "report": report, "search_open": is_open, "search_reason": reason}))
+    append_trail(t["id"], "check", result, n, category, fingerprint=fingerprint,
+                 report_sha256=file_sha(report) if report.is_file() else None, message=log, debt=debt)
+    more, _ = alternate_fields(environment, t, compiler, fingerprint, result, asked)
+    print_check(t, result, n, report, debt, **more)
     if log:
         print(log)
 
@@ -1320,7 +2479,15 @@ def cmd_check(a):
 def cmd_verify(a):
     frozen_check()
     t, _ = read_ticket(a.id)
-    environment, compiler = prepare(t, full=True, judge=False)
+    compiler = own = compiler_for(t["unit"])
+    if a.alternate:  # the alternate a writer's flag claim names: it comes from the contract or not at all
+        listed = alternates()
+        if a.alternate not in listed:
+            die(f"verify --alternate: `{a.alternate}` is not one of the contract's alternates "
+                f"({', '.join(listed) or 'it lists none'}); nothing was built or recorded")
+        own = listed[a.alternate].get("compiler") or compiler
+        stop_if_unlisted(own, f"alternate `{a.alternate}`", "an alternate is built only with its own compiler")
+    environment = doctor(full=True, need=tools_needed([compiler, own]))
     refuse_unless(t, "bytes-match")
     if a.category == "none":  # a writer that matched reports no category
         a.category = None
@@ -1336,6 +2503,7 @@ def cmd_verify(a):
     rec = {"id": aid, "ticket": a.id, "unix": stamp, "model": a.model, "tier": t["tier"],
            "category": a.category or "", "differ_bytes": None, "evidence": evidence.relative_to(ROOT).as_posix()}
     outside = [p for p in changed if p != t["source"]]
+    debt, claim = [], None
     if outside:
         result, n, log = "guardrail", None, f"branch touches guarded paths: {outside}"
         swept = [q for q in outside if q.startswith(("tickets/", "ledger/"))]
@@ -1348,8 +2516,13 @@ def cmd_verify(a):
             dest = Path(tree) / t["source"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src)
-            result, n, log = build_and_diff(environment, t, compiler, tree, str(evidence))
-    rec.update(result=result, differ_bytes=n, source_sha256=sha(src))
+            result, n, log = build_and_diff(environment, t, compiler, tree, str(evidence), debt)
+            if a.alternate and result == "differ":
+                claim = clean_tree_claim(environment, t, own, tree, a.alternate, aid)
+    if claim:  # the attempt stays a difference: a flag claim is never a match
+        rec["flag_claim"] = a.alternate
+    rec.update(result=result, differ_bytes=n, source_sha256=sha(src),
+               debt=dict(collections.Counter(d["kind"] for d in debt)))
     if result == "bytes-match":
         rec["category"] = ""
     elif not rec["category"]:
@@ -1361,9 +2534,15 @@ def cmd_verify(a):
         with evidence.open("a", encoding="utf-8", newline="\n") as f:
             f.write(ROUND_EVIDENCE + json.dumps(template_round, sort_keys=True) + "\n")
     append("attempts.jsonl", rec)
+    out = {"attempt": aid, "result": result, "differ_bytes": n}
+    if a.alternate:
+        out["flag_claim"] = a.alternate if claim else None
     if result == "bytes-match":
         move(a.id, "bytes-match")
-    print(json.dumps({"attempt": aid, "result": result, "differ_bytes": n}))
+    elif claim:  # parked until the contract names the unit's flags; the writer's branch is left as it is
+        out["status"] = move(a.id, "park", alternate=a.alternate, source_sha256=rec["source_sha256"],
+                             evidence=claim.relative_to(ROOT).as_posix(), attempt=aid)
+    print(json.dumps(out))
     sys.exit(0 if result == "bytes-match" else 4)
 
 
@@ -1517,7 +2696,9 @@ def cmd_revalidate(a):
     for i in gone:
         print(f"REGRESSED {i} on {ref}: the candidate holds no such ticket")
     # One report path for the whole run: nothing reads a report after its ticket is judged.
-    with (contextlib.nullcontext(str(ROOT)) if judging else Worktree(ref)) as tree, temp_folder("rep") as reports:
+    with (contextlib.nullcontext(str(ROOT)) if judging else Worktree(ref)) as tree, temp_folder("rep") as reports, \
+            contextlib.ExitStack() as opened:
+        before = []  # the integration branch's tree, checked out once a ref trips a rule
         report = str(Path(reports) / "diff.txt")
         if a.header:
             name = Path(a.header).name.casefold()  # every ticket that reaches the header, through any chain
@@ -1534,8 +2715,23 @@ def cmd_revalidate(a):
             measured += 1
             with contextlib.suppress(OSError):
                 os.unlink(report)
-            result, n, _ = build_and_diff(environment, t, built_with[t["unit"]], tree, report)
+            legacy = []
+
+            def failing(bad):
+                """A rule the match already trips is legacy debt. What a ref itself writes still fails."""
+                new = []
+                if not on_integ:
+                    if not before:
+                        before.append(opened.enter_context(Worktree(CFG["integration_branch"])))
+                    new = added_refusals(bad, before[0], t["source"], shared_types(tree))
+                if not new:
+                    legacy.extend(bad)
+                return new
+
+            result, n, _ = build_and_diff(environment, t, built_with[t["unit"]], tree, report, failing=failing)
             ok = result == "bytes-match"
+            for line in legacy if ok else []:
+                print(f"LEGACY {t['id']} on {ref}: {line}")
             if not ok:
                 bad += 1
                 print(f"REGRESSED {t['id']} on {ref}: {result} {n}")
@@ -1566,8 +2762,93 @@ def grams(data):
 
 def cmd_similar(a):
     t, _ = read_ticket(a.id)
-    for s, o, _ in closest_solved(t, a.n):
-        print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}")
+    if not CFG.get("reference"):
+        print("no reference adapter in decomp.json: raw bytes are compared, and twins are the byte-identical "
+              "functions only", file=sys.stderr)
+    for s, o, _, twin in closest_solved(t, a.n):
+        print(f"{s:.2f} {o['id']} {o['size']}B {o['source']}{' twin' if twin else ''}")
+
+
+def symbol_names(unit):
+    """The symbol map as `unit` reads it: address to name, a global name before one private to the unit.
+
+    A name private to another unit (`<unit>:<name>`) names nothing here.
+    """
+    path = ROOT / SYMBOLS
+    entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    names = {}
+    for name, address in sorted(entries.items(), key=lambda e: e[0].startswith(f"{unit}:")):
+        private = re.match(r"u\d+:", name)  # a C++ name holds `::`, which is not this prefix
+        if not private or private[0] == f"{unit}:":
+            names.setdefault(same_address(address), name)
+    return names
+
+
+def notes_of(body):
+    """The ticket's attempt notes, oldest first, as `note` writes them."""
+    section = body.partition("## Notes\n")[2].split("\n## ")[0]
+    return [line[2:] for line in section.splitlines() if line.startswith("- ")]
+
+
+def last_check(tid):
+    last = next((r for r in reversed(trail(tid)) if r["by"] == "check"), None)
+    if not last:
+        return None
+    report = check_dir(tid) / "diff.txt"
+    return {"result": last["result"], "category": last["category"] or None, "differ_bytes": last["differ_bytes"],
+            "report": str(report) if report.is_file() else None}
+
+
+def references_of(t, index):
+    """The ticket's references with their names from the symbol map, or "unavailable" with no reference adapter."""
+    if t["id"] not in index:
+        die(f"inventory.json has no in-scope function {t['id']}")
+    if not CFG.get("reference"):
+        return "unavailable"
+    names = symbol_names(t["unit"])
+    return [{"offset": r["offset"], "kind": r["kind"], "target": r["target"],
+             "name": names.get(same_address(r["target"]))} for r in index[t["id"]]["references"]]
+
+
+def gap_lines(references):
+    """The lines `dossier --gaps` prints: one per reference the symbol map cannot name."""
+    if references == "unavailable":
+        return []
+    return [f"{r['target']} {r['offset']} {r['kind']}" for r in references if r["name"] is None]
+
+
+def cmd_dossier(a):
+    """Print what the tool knows about one ticket, as one JSON line. It builds nothing and changes no project file."""
+    t, body = read_ticket(a.id)
+    index = twin_index()
+    references = references_of(t, index)
+    strings = unresolved = "unavailable"
+    if references != "unavailable":
+        strings = [{"offset": r["offset"], "target": r["target"], "text": r["text"].strip()}
+                   for r in index[t["id"]]["references"] if r["kind"] == "data" and "text" in r]
+        unresolved = sum(r["name"] is None for r in references)
+    if a.gaps:
+        if references == "unavailable":
+            print("no reference adapter in decomp.json: unresolved references cannot be listed", file=sys.stderr)
+            return
+        for line in gap_lines(references):
+            print(line)
+        return
+    group = next((g for g in twin_groups(index) if t["id"] in g), [])
+    is_open, reason = gate(t)
+    notes = notes_of(body)
+    print(json.dumps({
+        **{k: t[k] for k in ("id", "unit", "address", "size", "tier", "status")},
+        "compiler": compiler_name(t["unit"]) or None,
+        "unresolved": unresolved, "references": references, "strings": strings,
+        "twins": [{"id": tid, "status": read_ticket(tid)[0]["status"] if ticket_path(tid).is_file() else None}
+                  for tid in group],
+        "similar": [{"closeness": round(c, 2), "id": o["id"], "size": o["size"], "source": o["source"], "twin": twin}
+                    for c, o, _, twin in closest_solved(t)],
+        "last_check": last_check(t["id"]),
+        "search_open": is_open, "search_reason": reason,
+        "notes": {"count": len(notes), "latest": notes[-1] if notes else None},
+    }))
 
 
 def cmd_lock(a):
@@ -1656,7 +2937,7 @@ def cmd_link(a):
         for unit, mine in sorted(source.items()):
             t = next(t for t in ts if t["unit"] == unit)
             obj = objdir / f"{unit}.obj"
-            b = adapter(CFG["build"], t, built_with[unit], str(obj), "", tree, environment)
+            b = adapter(CFG["build"], t, built_with[unit], str(obj), "", tree, environment, alternate=unit_alternate(unit))
             if b.returncode != 0:
                 why = f"unit {unit} did not build: {(b.stderr or b.stdout)[-2000:]}"
                 break
@@ -1724,12 +3005,75 @@ def milestone_line(ts):
 
 
 def project_state(ts):
-    """finished, stuck or more. Regressed and blocked-reference tickets are not ready work here."""
+    """finished, stuck or more. Regressed, blocked-reference and blocked-contract tickets are not ready work here."""
     if ts and all(t["status"] == "revalidated" for t in ts):
         return "finished"
-    if any(t["status"] not in ("regressed", "blocked-reference", "revalidated") for t in ts):
+    if any(t["status"] not in ("regressed", "blocked-reference", "blocked-contract", "revalidated") for t in ts):
         return "more"
     return "stuck"
+
+
+DEBT_KINDS = ("steering", "pointer-arithmetic", "placeholder-name", "legacy")
+REFUSAL_LINE = re.compile(r"line (\d+): ")
+
+
+def matched_debt(ts):
+    """The debt of the matched functions, from the integration branch's source as it stands: {ticket id: [kinds]}.
+
+    Each unit's source is read and scanned once, and a line belongs to the function whose marker precedes it.
+    A refusal a matched function trips now is `legacy` debt. A ticket whose marker the source does not hold
+    (a match not merged yet) carries none. Paid debt is gone from the source, so it is gone from here.
+    """
+    mine = [t for t in ts if t["status"] in MATCHED]
+    out = {}
+    if not mine:
+        return out
+    with Worktree(CFG["integration_branch"]) as tree:
+        shared = shared_types(tree)
+        for source in sorted({t["source"] for t in mine}):
+            if not (Path(tree) / source).is_file():
+                continue
+            text = (Path(tree) / source).read_text(encoding="utf-8", errors="replace")
+            marks = [(text.count("\n", 0, m.start()) + 1, m.group(1)) for m in MARKER.finditer(text)]
+
+            def owner(n):
+                before = [tid for at, tid in marks if at <= n]
+                return before[-1] if before else None
+
+            bad, owed = refusals(tree, source, shared)
+            found = [(d["line"], d["kind"]) for d in owed]
+            found += [(int(m[1]), "legacy") for m in (REFUSAL_LINE.match(v) for v in bad) if m]
+            for n, kind in found:
+                tid = owner(n)
+                if tid and sum(1 for _, k in marks if k == tid) == 1:
+                    out.setdefault(tid, set()).add(kind)
+    ids = {t["id"] for t in mine}
+    return {tid: [k for k in DEBT_KINDS if k in kinds] for tid, kinds in out.items() if tid in ids}
+
+
+def claim_lines(ts):
+    """Print one line per unit with open flag claims, and the FLAG-CLAIM line. Prints nothing when none is open.
+
+    A claim is open while its ticket is `blocked-contract`, under its latest `flag-claim` event. A unit with
+    claims and matches under its own flags is a suspect boundary: a unit has one flag set."""
+    latest = {}
+    for e in records("events.jsonl"):
+        if e["event"] == "flag-claim":
+            latest[e["ticket"]] = e
+    per_unit = {}
+    for t in ts:
+        e = latest.get(t["id"])
+        if t["status"] == "blocked-contract" and e:
+            per_unit.setdefault(t["unit"], {}).setdefault(e["alternate"], []).append(t["id"])
+    for unit in sorted(per_unit):
+        matched = sum(1 for t in ts if t["unit"] == unit and t["status"] in MATCHED)
+        parts = [f"{name}: {', '.join(sorted(ids))}" for name, ids in sorted(per_unit[unit].items())]
+        print(f"flag-claim: {unit} | " + " | ".join(parts) + f" | matched under own flags: {matched}"
+              + (" | SUSPECT-BOUNDARY" if matched else ""))
+    if per_unit:
+        n = sum(len(ids) for u in per_unit.values() for ids in u.values())
+        print(f"FLAG-CLAIM: {n} parked tickets in {len(per_unit)} units match only under another flag set. "
+              "Tell the user to run /decomp-setup to decide the units' flags.")
 
 
 def cmd_report(a):
@@ -1760,6 +3104,11 @@ def cmd_report(a):
     print("excluded:  " + (", ".join(f"{k} {v}" for k, v in sorted(excl.items())) or "none"))
     print(f"state:     {project_state(ts)}")
     print(f"milestone: {milestone_line(ts)}")
+    twins = twin_line(ts, atts)
+    if twins:
+        print(twins)
+    print(f"gaps:      {len(blocked_at_dispatch(ts))} blocked at dispatch by the gap list")
+    claim_lines(ts)
     by_model = {}
     for m in matches:
         c = by_model.setdefault(m["model"], [0, 0])
@@ -1790,7 +3139,9 @@ def cmd_report(a):
     # Early warning: many small attempts, no match at all.
     small = [r for r in atts if r["tier"] in ("TINY", "SMALL")]
     if len(small) >= EARLY_WARNING_ATTEMPTS and not any(r["result"] == "bytes-match" for r in atts):
-        print(f"EARLY-WARNING: {len(small)} TINY/SMALL attempts, no match. Suspect the contract's compiler or flags; stop and tell the user to revisit /decomp-setup.")
+        first = (" Test the contract's alternates first: " + ", ".join(alternates()) + ".") if alternates() else ""
+        print(f"EARLY-WARNING: {len(small)} TINY/SMALL attempts, no match. Suspect the contract's compiler or flags;{first} "
+              "stop and tell the user to revisit /decomp-setup.")
 
     # OPEN.md: latest category of every unsolved ticket, grouped.
     latest = {}
@@ -1807,6 +3158,17 @@ def cmd_report(a):
             lines.append(f"- `{c}`: {len(ids)} tickets ({', '.join(ids[:5])}{', ...' if len(ids) > 5 else ''})")
     (ROOT / "OPEN.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"open:      {sum(len(v) >= OPEN_THRESHOLD for v in groups.values())} recurring categories (OPEN.md)")
+
+    # DEBT.md: the matched functions that carry debt, by kind, from the integration branch's source.
+    owed = matched_debt(ts)
+    by_kind = {k: sorted(tid for tid, kinds in owed.items() if k in kinds) for k in DEBT_KINDS}
+    print("debt:      " + ", ".join(f"{k} {len(v)}" for k, v in by_kind.items())
+          + f" ({len(owed)} matched functions affected)")
+    lines = ["# Debt", "", f"Generated by `decomp.py report` at {now()}. Matched functions that carry debt, by kind, "
+             f"read from `{CFG['integration_branch']}`'s source: a line removed there is gone from this list.", ""]
+    for k, ids in by_kind.items():
+        lines += [f"## {k} ({len(ids)})", ""] + ([f"- {i}" for i in ids] or ["None."]) + [""]
+    (ROOT / "DEBT.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
     # PATTERNS.md lint.
     status_of = {t["id"]: t["status"] for t in ts}
@@ -2361,7 +3723,11 @@ def shape(text):
 
 
 def closest_solved(t, n=SIMILAR_N, with_source=False):
-    """The matched functions closest to the ticket, as (closeness, ticket, the function's source) triples, closest first.
+    """The matched functions closest to the ticket, as (closeness, ticket, the function's source, whether it is
+    a twin) tuples: the twins first, then closest first.
+
+    Closeness is over the bytes with the address operands masked, from the twin index, where the project has
+    a reference adapter, and over the bytes as they are otherwise.
 
     This is the one answer `similar` prints and the bonus of `search` reads. A function's source is
     its unit's text from its marker to the next marker, read only with_source: the bonus leaves out
@@ -2378,9 +3744,12 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
     if not solved:
         return []
     try:
-        mine = grams((ROOT / t["expected"]).read_bytes())
+        raw = (ROOT / t["expected"]).read_bytes()
     except OSError:
         return []
+    index = twin_index() if CFG.get("reference") else {}
+    own = index.get(t["id"])
+    mine = grams(bytes.fromhex(own["masked_bytes"]) if own else raw)
     scored = []
     for tid in solved:
         try:
@@ -2390,7 +3759,7 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
         if o["status"] not in MATCHED:  # a match that has since regressed is no model
             continue
         try:
-            g = grams((ROOT / o["expected"]).read_bytes())
+            theirs = (ROOT / o["expected"]).read_bytes()
             text = (ROOT / o["source"]).read_text(encoding="utf-8", errors="replace") if with_source else ""
         except OSError:
             continue
@@ -2401,9 +3770,15 @@ def closest_solved(t, n=SIMILAR_N, with_source=False):
             if at is None:
                 continue
             body = text[marks[at].end():marks[at + 1].start() if at + 1 < len(marks) else len(text)]
+        other = index.get(tid)
+        if CFG.get("reference"):
+            twin = bool(own and other) and twin_key(own) == twin_key(other)
+        else:
+            twin = o["size"] == t["size"] and theirs == raw
+        g = grams(bytes.fromhex(other["masked_bytes"]) if own and other else theirs)
         if mine and g:
-            scored.append((len(mine & g) / len(mine | g), o, body))
-    return sorted(scored, key=lambda x: (-x[0], x[1]["id"]))[:n]
+            scored.append((len(mine & g) / len(mine | g), o, body, twin))
+    return sorted(scored, key=lambda x: (not x[3], -x[0], x[1]["id"]))[:n]
 
 
 def with_similar(template, near):
@@ -2413,7 +3788,7 @@ def with_similar(template, near):
     in such a function, by that function's closeness. A choice point whose alternatives all get the
     same bonus is left alone: the functions say nothing about it.
     """
-    near = [(s, f" {shape(text)} ") for s, _, text in near if s > 0]
+    near = [(s, f" {shape(text)} ") for s, _, text, _ in near if s > 0]
     parts = []
     for p in template.parts:
         if near and isinstance(p, Choice):
@@ -2714,6 +4089,7 @@ class Worker:
         self.objdir = Path(folder) / "obj"
         self.report = Path(folder) / "diff.txt"
         self.objdir.mkdir(parents=True)
+        self.shared = shared_types(tree)
         for rel in beside(tree, t["source"], template_text):
             dest = Path(folder) / "unit" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2725,7 +4101,7 @@ class Worker:
         marks = marker_count(text, self.t["id"])
         if marks != 1:
             return Score("guardrail", None, f"expected one '@decomp {self.t['id']}' marker comment, found {marks}")
-        bad = scan(text)
+        bad = scan(text, shared=self.shared)[0]
         if bad:
             return Score("guardrail", None, "\n".join(bad))
         return None
@@ -4442,10 +5818,12 @@ def search_context(t, compiler, tree, text):
             h.update(str(part).encode("utf-8", errors="replace") + b"\0")
 
     entry = next((x for x in toolchain()["tools"] if x["name"] == compiler), None)
-    put(t["id"], compiler, CFG["build"], CFG["diff"], json.dumps(entry, sort_keys=True))
+    put(t["id"], compiler, CFG["build"], CFG["diff"], json.dumps(entry, sort_keys=True), unit_alternate(t["unit"]))
+    put(json.dumps([CFG.get(k) for k in PATTERN_KEYS]))  # a cached score never outlives a list that now refuses it
     for rel in [t["expected"], SYMBOLS] + beside(tree, t["source"], text):
         f = Path(tree) / rel
         put(rel, file_sha(f) if f.is_file() else "")
+    put(*sorted({n for n, _ in type_definitions(text)} & shared_types(tree)))  # a copy the scan now refuses
     tools = Path(tree) / "tools"
     for f in sorted(tools.rglob("*")) if tools.is_dir() else []:
         if f.is_file() and "__pycache__" not in f.parts and f.stat().st_size <= 1 << 20:
@@ -6220,12 +7598,24 @@ def main():
     s.add_parser("gen-tickets").set_defaults(f=cmd_gen_tickets)
     x = s.add_parser("next"); x.add_argument("--n", type=int, default=3); x.add_argument("--first"); x.add_argument("--reason"); x.set_defaults(f=cmd_next)
     x = s.add_parser("claim"); x.add_argument("id"); x.add_argument("--by", required=True); x.set_defaults(f=cmd_claim)
-    x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open"); x.set_defaults(f=cmd_release)
+    x = s.add_parser("unpark"); x.add_argument("id"); x.add_argument("--by", required=True); x.set_defaults(f=cmd_unpark)
+    x = s.add_parser("release"); x.add_argument("id"); x.add_argument("--to", default="open")
+    x.add_argument("--gap-list", action="store_true"); x.set_defaults(f=cmd_release)
     x = s.add_parser("inventory"); x.add_argument("--redo", action="store_true"); x.set_defaults(f=cmd_inventory)
     x = s.add_parser("disasm"); x.add_argument("id"); x.set_defaults(f=cmd_disasm)
-    x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category"); x.set_defaults(f=cmd_check)
+    x = s.add_parser("alternates"); x.add_argument("id"); x.set_defaults(f=cmd_alternates)
+    x = s.add_parser("refs"); x.add_argument("function"); x.add_argument("--expect", nargs=3, metavar=("OFFSET", "KIND", "TARGET"))
+    x.set_defaults(f=cmd_refs)
+    x = s.add_parser("twins"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_twins)
+    x = s.add_parser("port"); x.add_argument("id", nargs="?"); x.set_defaults(f=cmd_port)
+    x = s.add_parser("dossier"); x.add_argument("id"); x.add_argument("--gaps", action="store_true")
+    x.set_defaults(f=cmd_dossier)
+    x = s.add_parser("check"); x.add_argument("id"); x.add_argument("--category")
+    x.add_argument("--force", action="store_true"); x.add_argument("--alternates", action="store_true")
+    x.set_defaults(f=cmd_check)
     x = s.add_parser("verify"); x.add_argument("id"); x.add_argument("--model", required=True)
     x.add_argument("--category"); x.add_argument("--branch"); x.add_argument("--template-round", action="store_true")
+    x.add_argument("--alternate")
     x.set_defaults(f=cmd_verify)
     x = s.add_parser("audit"); x.add_argument("id"); x.add_argument("verdict", choices=["pass", "fail"])
     x.add_argument("--auditor", required=True); x.add_argument("--note"); x.add_argument("--branch"); x.set_defaults(f=cmd_audit)
@@ -6255,6 +7645,11 @@ def main():
     CFG.setdefault("integration_branch", "main")
     CFG.setdefault("frozen", {"decomp-setup": ["decomp.json", "toolchain.json", "DECOMP.md", "tools"],
                               "decomp-start": ["inventory.json", "expected"]})
+    # A bad entry stops every command but the start of a candidate run, which may be the one that repairs it.
+    if not (a.cmd == "revalidate" and a.candidate and not a.judged_for):
+        for key in PATTERN_KEYS:
+            pattern_list(key)
+        alternates()
     sweep_temp()
     try:
         a.f(a)

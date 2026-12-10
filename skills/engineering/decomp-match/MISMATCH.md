@@ -17,7 +17,7 @@ The Check column gives x86 spellings as examples. On another architecture, look 
 | `data-layout` | Different field offset or structure size | A `reference-gap`: stop and report it |
 | `calling-convention` | `ret N`, caller cleanup, `ecx` as `this`, register arguments | Member function versus free function, `__stdcall`/`__cdecl`/`__fastcall`/`__thiscall` from the shared declaration. A wrong declaration is a `reference-gap` |
 | `inlining` | A `call` where the original has a body, or the reverse | Write the helper `inline` or `static`, or call it out of line. A helper's definition belongs in its own unit or a shared header |
-| `optimization` | Code shape that no change to this function affects | Suspect the contract's flags. Record it and stop; the coordinator watches for a recurring pattern |
+| `optimization` | Code shape that no change to this function affects. An exception or unwind frame (its setup, its handler, its tables) present on one side only is this category, never a source problem | None in the source: suspect the contract's flags. Pass the category to `check` (`--category optimization`), so the tool tries the contract's alternates. On a `flag_claim`, stop and report it. Without one, record it and stop; the coordinator watches for a recurring pattern |
 | `unit-order` | The function's bytes match, but its references or alignment differ | Its position in the unit, or a `static` or global defined in the wrong place |
 | `build-fail` | The compiler's first error | Your own syntax or types; a missing shared declaration is a `reference-gap` |
 

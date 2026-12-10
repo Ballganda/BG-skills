@@ -17,7 +17,7 @@ The leading word is **byte-for-byte**: the original binary is the authority, the
 | Part | What it settles |
 | --- | --- |
 | The goal | Source that the contract's compiler and flags turn into the original's bytes, for every in-scope function |
-| [Guardrails](../../skills/engineering/decomp-standards/GUARDRAILS.md) | Eight rules no contract loosens, plus the auditor's checklist |
+| [Guardrails](../../skills/engineering/decomp-standards/GUARDRAILS.md) | Ten rules no contract loosens (the last two take their name lists from the contract), plus the auditor's checklist |
 | Size tiers | TINY (25 B or less), SMALL (to 256 B), MEDIUM (to 511 B), LARGE (512 B or more); the contract maps each to a model and an attempt budget |
 | Mismatch categories | One tag per failed attempt, for the category that best explains the first differing instruction |
 | Commits | Every commit a decomp skill makes ends with the harness's attribution lines. This covers the coordinator's ledger commits, writers' source commits, and `decomp-reference`'s repair commits. |
@@ -29,10 +29,32 @@ The guardrails, in short:
 - No assembly in any form, even where the original used it; such a function is `asm-origin` and out of scope.
 - Only the contract's compiler and flags, with pragmas and attributes held to the contract's allowlists, and no spelling that hides a directive from a reader.
 - Bytes come straight from the compiler, with no post-processing.
-- Every declaration comes from the shared headers or from evidence in the binary.
+- Every declaration comes from the shared headers or from evidence in the binary. The tool refuses a unit that defines its own copy of a type a shared header defines.
 - Only the project tool records a match.
 - Any construct written only to steer the compiler is declared with a `fakematch:` comment, within the contract's rule.
 - Scope, compiler and flags change only through `/decomp-setup`, recorded in an ADR.
+- No identifier matching the contract's leftover patterns: a name a decompiler or other tool invented.
+- No comment matching the contract's comment-ban patterns: tool, model and decompiler names.
+
+Breaking a rule is a **refusal** and fails the attempt. An accepted shortcut is **debt**: a declared steering line, a field reached by pointer arithmetic, or a name matching the contract's placeholder patterns, such as one made from an address. The tool lists it in `check` and counts it in the attempt record, and it never changes a result.
+
+A rule switched on after a function matched cannot undo the match. `revalidate` reports what that function trips as `legacy` debt while its bytes still match, and `check` and `verify` still refuse it.
+
+## Twins
+
+**Twins** are functions that are the same code apart from the addresses they call and read, such as accessors, thunks and instantiations of one template. The `twins` command lists them in groups, largest first, with how many of each group are matched, or the one group of a ticket you name. The group sizes show how much of a target repeats before any model is spent on it.
+
+A group is exact: same size, same bytes once the address operands are masked, and the same kinds of reference in the same places. The masking comes from the project's optional reference adapter. Without that adapter, only byte-identical functions of equal size are twins. The command changes no project file; its index stays on your machine.
+
+The `port` command settles an open twin from a matched one with no model. It takes the source of a twin that is already audited and integrated, replaces the names that differ (read from the symbol map, as whole identifiers), writes the result under the open ticket's marker on its writer branch, and builds and compares it. A port is an attempt, not a match: a byte match still passes `verify` and the audit like a writer's work, and the guardrails apply to it unchanged.
+
+A port that cannot name an address prints the addresses the symbol map lacks and builds nothing, so the gap goes to repair. A port that does not match costs one compile: it leaves a note on the ticket naming the twin, the result and the bytes differing, and the ticket stays open for a writer. Each pair of ticket and donor source is tried once.
+
+## Dossier
+
+The `dossier` command prints one record for one ticket, so a writer does not rebuild by hand what the tool already knows. It lists every call, jump and data reference in instruction order with its name from the symbol map, the strings the function reads, its twins and closest solved functions, the last check, whether template search is open, and the latest note. `--gaps` prints only the references the symbol map cannot name, which are the addresses to repair.
+
+References and strings come from the optional reference adapter; without it they read `unavailable` and the rest of the record is printed. The record holds no decompiler pseudocode, and types, fields and calling conventions are still the writer's to recover. The command builds nothing and changes no project file.
 
 ## Template search
 
