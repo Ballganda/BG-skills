@@ -42,7 +42,7 @@ The orchestrator reads the tickets as a **task graph**, not a list. A ticket is 
 
 ## The integration branch
 
-Everything from a ticket batch lands on one branch. Each implementer works in its own worktree based on the integration branch tip, builds its ticket with `tdd`, runs single test files as it goes and the full suite once at the end, commits, and merges the integration branch tip into its own branch before reporting done. The orchestrator then does the merge itself; a merger subagent is started only for a conflict it cannot resolve trivially.
+Everything from a ticket batch lands on one branch. Each implementer works in its own worktree based on the integration branch tip, builds its ticket with `tdd`, runs single test files as it goes, commits, merges the integration branch tip into its own branch, and then runs the full suite once. If the tip moves again, it reruns the suite only when the new merge touches files it changed. It writes any script to a file instead of a shell heredoc, which can mangle quotes, backslashes and line endings. The orchestrator then does the merge itself; a merger subagent is started only for a conflict it cannot resolve trivially.
 
 A run uses one set of commit attribution lines. The orchestrator takes them from your instructions, otherwise from its harness (a harness with none gives a run with none), states them with the batch, and gives them word for word to every implementer and merger, which use them in place of their own harness's lines. The script's merge commits end with them too, and a resumed run keeps the lines it began with. Pull request text is unaffected.
 
