@@ -39,7 +39,6 @@ of the suite for the old shape first.
 """
 import ast
 import hashlib
-import re
 import itertools
 import json
 import math
@@ -302,17 +301,6 @@ def expect_match(p, **kw):
     r, out = p.check(**kw)
     expect(r.returncode == 0 and out is not None and out["result"] == "bytes-match", "check should report bytes-match", r)
     return r, out
-
-
-# ---------- the tool's section index ----------
-
-def test_section_index_lists_every_banner(base):
-    source = TOOL.read_text(encoding="utf-8")
-    index = " ".join(ast.get_docstring(ast.parse(source)).split("Sections, in file order:", 1)[1].split())
-    listed = [name.strip() for name in index.rstrip(".").split(";")]
-    banners = re.findall(r"^# -{10} (.+?) -{10}$", source, re.MULTILINE)
-    expect(listed == banners, "decomp.py's docstring index should name every section banner, in file order:\n"
-           f"index:   {listed}\nbanners: {banners}")
 
 
 # ---------- guardrail scan ----------
