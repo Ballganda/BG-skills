@@ -6,6 +6,7 @@ decomp-setup tag. It is the only writer of ticket statuses and ledger records.
 Standard library only. Run from the project root: python tools/decomp.py <cmd>.
 
 Sections are marked by a banner line `# ---------- name ----------`; search for it.
+A new banner also goes in the index below, which a test compares with the banners.
 Sections, in file order: environment; tickets; ledger; ticket lifecycle; build and
 compare; commands; check trail and the template-search gate; template search;
 template search: the priors, and which candidates a block tries when it cannot try

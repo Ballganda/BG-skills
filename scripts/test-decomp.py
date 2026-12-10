@@ -13,6 +13,7 @@ it in the background. While iterating, pass filters to run only the cases they
 select: a filter that is a full case name selects that case alone, and any other
 filter selects the cases whose names hold it as a run of whole words (split at
 underscores), for example: python scripts/test-decomp.py verify search_picks.
+A trailing underscore is not a whole word, so `pattern_` selects nothing.
 A filter that selects nothing exits 2, a module-level name bound twice exits 3,
 and --list prints the selected names without running them.
 
