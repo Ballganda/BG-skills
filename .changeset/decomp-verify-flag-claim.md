@@ -1,5 +1,0 @@
----
-"bg-skills": minor
----
-
-`decomp.py verify` confirms a writer's flag claim with the new `--alternate <name>`. It rebuilds the writer's branch in a clean tree under the contract's flags and, on a difference, once under that alternate. When the alternate's build equals the original in every byte it records a `flag-claim` event (ticket, unit, alternate, source hash, evidence path) and parks the ticket in the new status `blocked-contract`, with the writer's branch kept. A flag claim is never a match: the attempt stays `differ`, no match is recorded, and `next` never lists the ticket. When the clean tree disagrees, or matches under the contract's own flags, no claim is recorded and the attempt is judged as before. An alternate the contract does not list is refused. `decomp-run` passes the alternate a writer reported, and neither escalates nor redispatches a parked ticket. `report` reads `stuck` when only blocked, parked, and regressed tickets remain. Without `--alternate`, `verify` is unchanged.
